@@ -5,29 +5,18 @@
 # All outputs are in outputs.tf
 
 locals {
-  # Subnet + gateway for the PVE LAN (192.168.100.0/24, gw .1).
-  # These feed directly into cloud-init so the guest never needs a DHCP
-  # reservation — the address is pinned at first boot.
-  lan_prefix  = 24
-  lan_gateway = "192.168.100.1"
-  nameservers = "1.1.1.1,8.8.8.8"
-
-  # Assigned IPs are chosen from the same /24 and match tf.sh's inventory.
-  ip_cp = "192.168.100.210"
-  ip_w1 = "192.168.100.211"
-  ip_w2 = "192.168.100.212"
-
   # Template name derived from ubuntu_version (e.g., ubuntu-24.04-cloudinit-template)
   pm_template = "ubuntu-${var.ubuntu_version}-cloudinit-template"
 }
 
 # ============================================================
 # Module calls – QEMU/Proxmox path via modules/qm_vm
+# VM names include environment suffix (dev/stg/prd) for uniqueness
 # ============================================================
 module "rke2_cp_01" {
   source = "git::https://github.com/AstroLumina-Rise-n-Shine/AstroLumina-Terraform-Library.git//modules/qm_vm?ref=1.0.8"
 
-  vm_name            = "rke2-qm-cp-01"
+  vm_name            = "rke2-qm-dev-cp-01"
   vcpu               = var.cp_vcpu
   memory_mb          = var.cp_memory_mb
   disk_gb            = var.cp_disk_gb
@@ -44,9 +33,9 @@ module "rke2_cp_01" {
   pm_password       = var.pm_password
   pm_template       = local.pm_template
 
-  ipv4_address = "${local.ip_cp}/${local.lan_prefix}"
-  ipv4_gateway = local.lan_gateway
-  nameservers  = local.nameservers
+  ipv4_address = "${var.ip_cp}/${var.lan_prefix}"
+  ipv4_gateway = var.lan_gateway
+  nameservers  = var.nameservers
 
   environment = var.environment
 
@@ -59,7 +48,7 @@ module "rke2_cp_01" {
 module "rke2_wk_01" {
   source = "git::https://github.com/AstroLumina-Rise-n-Shine/AstroLumina-Terraform-Library.git//modules/qm_vm?ref=1.0.8"
 
-  vm_name            = "rke2-qm-wk-01"
+  vm_name            = "rke2-qm-dev-wk-01"
   vcpu               = var.worker_vcpu
   memory_mb          = var.worker_memory_mb
   disk_gb            = var.worker_disk_gb
@@ -76,9 +65,9 @@ module "rke2_wk_01" {
   pm_password       = var.pm_password
   pm_template       = local.pm_template
 
-  ipv4_address = "${local.ip_w1}/${local.lan_prefix}"
-  ipv4_gateway = local.lan_gateway
-  nameservers  = local.nameservers
+  ipv4_address = "${var.ip_w1}/${var.lan_prefix}"
+  ipv4_gateway = var.lan_gateway
+  nameservers  = var.nameservers
 
   environment = var.environment
 
@@ -91,7 +80,7 @@ module "rke2_wk_01" {
 module "rke2_wk_02" {
   source = "git::https://github.com/AstroLumina-Rise-n-Shine/AstroLumina-Terraform-Library.git//modules/qm_vm?ref=1.0.8"
 
-  vm_name            = "rke2-qm-wk-02"
+  vm_name            = "rke2-qm-dev-wk-02"
   vcpu               = var.worker_vcpu
   memory_mb          = var.worker_memory_mb
   disk_gb            = var.worker_disk_gb
@@ -108,9 +97,9 @@ module "rke2_wk_02" {
   pm_password       = var.pm_password
   pm_template       = local.pm_template
 
-  ipv4_address = "${local.ip_w2}/${local.lan_prefix}"
-  ipv4_gateway = local.lan_gateway
-  nameservers  = local.nameservers
+  ipv4_address = "${var.ip_w2}/${var.lan_prefix}"
+  ipv4_gateway = var.lan_gateway
+  nameservers  = var.nameservers
 
   environment = var.environment
 

@@ -12,8 +12,15 @@
 # TF_PLATFORM picks silently (automation/CI). Interactive terminal falls back
 # to prompts.
 #
-# Rule of the lab: one platform × one environment at a time (destroy before
-# switching — names, IPs and Tailscale hostnames are identical across envs).
+# 6 Environment combinations (platform × env):
+#   local  development (dev)  — IPs 192.168.200.210/211/212, VMs rke2-lbvrt-dev-*
+#   local  staging     (stg)  — IPs 192.168.200.220/221/222, VMs rke2-lbvrt-stg-*
+#   local  production  (prd)  — IPs 192.168.200.230/231/232, VMs rke2-lbvrt-prd-*
+#   remote development (dev)  — IPs 192.168.100.210/211/212, VMs rke2-qm-dev-*
+#   remote staging     (stg)  — IPs 192.168.100.220/221/222, VMs rke2-qm-stg-*
+#   remote production  (prd)  — IPs 192.168.100.230/231/232, VMs rke2-qm-prd-*
+#
+# Rule: one platform × one environment at a time (destroy before switching).
 # ============================================================
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -139,17 +146,30 @@ fi
 # Derive version without dots for template/image names
 UBUNTU_VERSION_NODOT="${UBUNTU_VERSION/./}"
 
-# VM names (kept in sync with main.tf) — distinct per platform
-# local:  rke2-lbvrt-cp-01 / rke2-lbvrt-wk-01 / rke2-lbvrt-wk-02
-# remote: rke2-qm-cp-01   / rke2-qm-wk-01   / rke2-qm-wk-02
+# VM names (kept in sync with main.tf) — distinct per platform and environment
+# local:  rke2-lbvrt-dev-cp-01 / rke2-lbvrt-dev-wk-01 / rke2-lbvrt-dev-wk-02 (dev)
+# local:  rke2-lbvrt-stg-cp-01 / rke2-lbvrt-stg-wk-01 / rke2-lbvrt-stg-wk-02 (staging)
+# local:  rke2-lbvrt-prd-cp-01 / rke2-lbvrt-prd-wk-01 / rke2-lbvrt-prd-wk-02 (production)
+# remote: rke2-qm-dev-cp-01   / rke2-qm-dev-wk-01   / rke2-qm-dev-wk-02   (dev)
+# remote: rke2-qm-stg-cp-01   / rke2-qm-stg-wk-01   / rke2-qm-stg-wk-02   (staging)
+# remote: rke2-qm-prd-cp-01   / rke2-qm-prd-wk-01   / rke2-qm-prd-wk-02   (production)
+
+# Environment short codes for VM names and inventory files
+case "$ENV" in
+    development) ENV_SHORT="dev" ;;
+    staging)     ENV_SHORT="stg" ;;
+    production)  ENV_SHORT="prd" ;;
+    *)           ENV_SHORT="dev" ;;
+esac
+
 if [[ "$PLATFORM" == "local" ]]; then
-    VM_CP_01="rke2-lbvrt-cp-01"
-    VM_WK_01="rke2-lbvrt-wk-01"
-    VM_WK_02="rke2-lbvrt-wk-02"
+    VM_CP_01="rke2-lbvrt-${ENV_SHORT}-cp-01"
+    VM_WK_01="rke2-lbvrt-${ENV_SHORT}-wk-01"
+    VM_WK_02="rke2-lbvrt-${ENV_SHORT}-wk-02"
 else
-    VM_CP_01="rke2-qm-cp-01"
-    VM_WK_01="rke2-qm-wk-01"
-    VM_WK_02="rke2-qm-wk-02"
+    VM_CP_01="rke2-qm-${ENV_SHORT}-cp-01"
+    VM_WK_01="rke2-qm-${ENV_SHORT}-wk-01"
+    VM_WK_02="rke2-qm-${ENV_SHORT}-wk-02"
 fi
 
 # -------------------------------------------------------
@@ -198,8 +218,7 @@ WAIT_INTERVAL=10
 WAIT_TIMEOUT_DEFAULT=600
 
 # Per-platform LAN addressing ground truth
-# For local: read from tfvars (with fallback to defaults matching network.xml)
-# For remote: hardcoded to match remote tfvars (192.168.100.0/24)
+# For all environments: read from tfvars (with fallback to defaults matching network config)
 
 read_tfvars_ip() {
     local tfvars_file="$TF_DIR/variables.tfvars"
@@ -216,17 +235,34 @@ read_tfvars_ip() {
     echo "$default_val"
 }
 
+# Default IPs per platform/environment (matching the tfvars files)
+# Local Dev:    192.168.200.210/211/212
+# Local Staging: 192.168.200.220/221/222
+# Local Prod:   192.168.200.230/231/232
+# Remote Dev:   192.168.100.210/211/212
+# Remote Staging: 192.168.100.220/221/222
+# Remote Prod:  192.168.100.230/231/232
+
 if [[ "$PLATFORM" == "local" ]]; then
-    # Libvirt NAT network (configs/local/network.xml); static reservations match MODULE calls below.
-    VM_CP_01_IP=$(read_tfvars_ip "ip_cp" "192.168.200.210")
-    VM_WK_01_IP=$(read_tfvars_ip "ip_w1" "192.168.200.211")
-    VM_WK_02_IP=$(read_tfvars_ip "ip_w2" "192.168.200.212")
+    case "$ENV" in
+        development)  DEF_CP="192.168.200.210"; DEF_W1="192.168.200.211"; DEF_W2="192.168.200.212" ;;
+        staging)      DEF_CP="192.168.200.220"; DEF_W1="192.168.200.221"; DEF_W2="192.168.200.222" ;;
+        production)   DEF_CP="192.168.200.230"; DEF_W1="192.168.200.231"; DEF_W2="192.168.200.232" ;;
+        *)            DEF_CP="192.168.200.210"; DEF_W1="192.168.200.211"; DEF_W2="192.168.200.212" ;;
+    esac
 else
-    # Proxmox PVE bridge (vmbr0 on 192.168.100.0/24). IPs set via cloud-init in modules/qm_vm.
-    VM_CP_01_IP="192.168.100.210"
-    VM_WK_01_IP="192.168.100.211"
-    VM_WK_02_IP="192.168.100.212"
+    case "$ENV" in
+        development)  DEF_CP="192.168.100.210"; DEF_W1="192.168.100.211"; DEF_W2="192.168.100.212" ;;
+        staging)      DEF_CP="192.168.100.220"; DEF_W1="192.168.100.221"; DEF_W2="192.168.100.222" ;;
+        production)   DEF_CP="192.168.100.230"; DEF_W1="192.168.100.231"; DEF_W2="192.168.100.232" ;;
+        *)            DEF_CP="192.168.100.210"; DEF_W1="192.168.100.211"; DEF_W2="192.168.100.212" ;;
+    esac
 fi
+
+# Read from tfvars (which contain the source of truth), fallback to defaults above
+VM_CP_01_IP=$(read_tfvars_ip "ip_cp" "$DEF_CP")
+VM_WK_01_IP=$(read_tfvars_ip "ip_w1" "$DEF_W1")
+VM_WK_02_IP=$(read_tfvars_ip "ip_w2" "$DEF_W2")
 
 # -------------------------------------------------------
 # Proxmox credentials (remote platform only)
@@ -1203,6 +1239,10 @@ case ${1:-} in
         fi
         terraform -chdir="$TF_DIR" init
         ;;
+    "ansible-inventory")
+        # Print the correct Ansible inventory file for the current platform/env
+        echo "${SCRIPT_DIR}/../AstroLumina-Ansible/inventory/_${PLATFORM}_${ENV_SHORT}.yml"
+        ;;
     "fmt")
         terraform -chdir="$TF_DIR" fmt -recursive
         ;;
@@ -1260,7 +1300,7 @@ case ${1:-} in
     *)
         cat <<EOF
 Terraform KVM/QEMU + Proxmox Helper
-====================================
+==================================
 Platform : $PLATFORM (set TF_PLATFORM or pass as first arg)
 Env      : $ENV  (set TF_ENV or pass as second arg)
 TF dir   : $TF_DIR
@@ -1273,7 +1313,7 @@ Commands:
   fmt               - Reformat .tf files recursively
   validate          - Dry-check syntax and module references
   plan              - Show what apply would do
-  apply             - Create / update VMs; then wait for cloud-init + tailscale, then dns-sync
+  apply             - Create / update VMs; then wait for cloud-init + tailscale
   destroy           - Destroy everything managed by this environment
   start [timeout]   - Start VMs (local only), then bring Tailscale up on each node
   stop              - Graceful shutdown VMs (local only)
@@ -1287,6 +1327,15 @@ Commands:
   download-iso      - Download Ubuntu ${UBUNTU_VERSION} cloud image to ~/ISOs/ (remote)
   upload-iso        - Upload ISO to Proxmox storage (remote)
   create-template   - Create cloud-init template VM 9000 on Proxmox (remote)
+  ansible-inventory - Print path to the Ansible inventory file for current platform/env
+
+Environment combinations (6 total):
+  local development  (dev)  -> inventory/_local_dev.yml
+  local staging      (stg)  -> inventory/_local_stg.yml
+  local production   (prd)  -> inventory/_local_prd.yml
+  remote development (dev)  -> inventory/_remote_dev.yml
+  remote staging     (stg)  -> inventory/_remote_stg.yml
+  remote production  (prd)  -> inventory/_remote_prd.yml
 
 Examples:
   $0 init
@@ -1307,7 +1356,8 @@ Examples:
   $0 remote development --ubuntu-version=26.04 apply
   # Or via env var:
   TF_UBUNTU_VERSION=26.04 $0 remote development download-iso
+  # Get Ansible inventory path:
+  $0 local production ansible-inventory
 EOF
-        exit 1
         ;;
 esac

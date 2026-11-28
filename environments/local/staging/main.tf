@@ -16,7 +16,7 @@ locals {
 module "rke2_cp_01" {
   source = "git::https://github.com/AstroLumina-Rise-n-Shine/AstroLumina-Terraform-Library.git//modules/libvirt_vm?ref=1.0.8"
 
-  vm_name            = "rke2-lbvrt-cp-01"
+  vm_name            = "rke2-lbvrt-stg-cp-01"
   vcpu               = var.cp_vcpu
   memory_mb          = var.cp_memory_mb
   disk_gb            = var.cp_disk_gb
@@ -47,7 +47,7 @@ module "rke2_cp_01" {
 module "rke2_wk_01" {
   source = "git::https://github.com/AstroLumina-Rise-n-Shine/AstroLumina-Terraform-Library.git//modules/libvirt_vm?ref=1.0.8"
 
-  vm_name            = "rke2-lbvrt-wk-01"
+  vm_name            = "rke2-lbvrt-stg-wk-01"
   vcpu               = var.worker_vcpu
   memory_mb          = var.worker_memory_mb
   disk_gb            = var.worker_disk_gb
@@ -78,7 +78,7 @@ module "rke2_wk_01" {
 module "rke2_wk_02" {
   source = "git::https://github.com/AstroLumina-Rise-n-Shine/AstroLumina-Terraform-Library.git//modules/libvirt_vm?ref=1.0.8"
 
-  vm_name            = "rke2-lbvrt-wk-02"
+  vm_name            = "rke2-lbvrt-stg-wk-02"
   vcpu               = var.worker_vcpu
   memory_mb          = var.worker_memory_mb
   disk_gb            = var.worker_disk_gb
