@@ -146,6 +146,26 @@ fi
 # Derive version without dots for template/image names
 UBUNTU_VERSION_NODOT="${UBUNTU_VERSION/./}"
 
+# -------------------------------------------------------
+# Per-environment tfvars = single source of truth for values.
+# Terraform only auto-loads terraform.tfvars / *.auto.tfvars, so
+# variables.tfvars must be passed explicitly to every command that
+# evaluates variables (plan / apply / destroy).
+# -------------------------------------------------------
+TFVARS_FILE="$TF_DIR/variables.tfvars"
+TFVARS_ARGS=()
+if [[ -f "$TFVARS_FILE" ]]; then
+    TFVARS_ARGS+=("-var-file=$TFVARS_FILE")
+else
+    echo "WARNING: $TFVARS_FILE not found — Terraform will prompt for values." >&2
+fi
+
+# The resolved Ubuntu version always wins over the tfvars value
+# (priority: --ubuntu-version / TF_UBUNTU_VERSION > variables.tfvars > 24.04).
+# Both root modules derive the base image / template name from var.ubuntu_version,
+# so this is the only version input Terraform needs.
+VERSION_VAR_ARGS=("-var=ubuntu_version=${UBUNTU_VERSION}")
+
 # VM names (kept in sync with main.tf) — distinct per platform and environment
 # local:  rke2-lbvrt-dev-cp-01 / rke2-lbvrt-dev-wk-01 / rke2-lbvrt-dev-wk-02 (dev)
 # local:  rke2-lbvrt-stg-cp-01 / rke2-lbvrt-stg-wk-01 / rke2-lbvrt-stg-wk-02 (staging)
@@ -186,10 +206,16 @@ ensure_tailscale_vars() {
 
     local missing=()
 
+    # Resolve the MagicDNS suffix: TAILSCALE_DNS > TAILSCALE_SUFFIX > tfvars.
+    if [[ -z "${TAILSCALE_DNS:-}" && -n "${TAILSCALE_SUFFIX:-}" ]]; then
+        TAILSCALE_DNS="${TAILSCALE_SUFFIX}"
+    fi
+    if [[ -z "${TAILSCALE_DNS:-}" ]]; then
+        TAILSCALE_DNS="$(read_tfvars_var tailscale_dns "")"
+    fi
+
     [[ -z "${TAILSCALE_AUTH_KEY:-}" ]]    && missing+=("TAILSCALE_AUTH_KEY")
     [[ -z "${TAILSCALE_DNS:-}" ]]         && missing+=("TAILSCALE_DNS")
-    [[ -z "${TAILSCALE_TAILNET:-}" ]]     && missing+=("TAILSCALE_TAILNET")
-    [[ -z "${TAILSCALE_API_TOKEN:-}" ]]   && missing+=("TAILSCALE_API_TOKEN")
 
     if [[ ${#missing[@]} -gt 0 ]]; then
         echo "ERROR: Missing required Tailscale environment variables (no defaults):" >&2
@@ -199,9 +225,7 @@ ensure_tailscale_vars() {
         echo "" >&2
         echo "Set them before running, e.g.:" >&2
         echo "  export TAILSCALE_AUTH_KEY=\"...\"" >&2
-        echo "  export TAILSCALE_DNS=\"...\"" >&2
-        echo "  export TAILSCALE_TAILNET=\"...\"  # or \"-\" for default" >&2
-        echo "  export TAILSCALE_API_TOKEN=\"...\"" >&2
+        echo "  export TAILSCALE_DNS=\"...\"     # or TAILSCALE_SUFFIX; falls back to tfvars" >&2
         return 1
     fi
 
@@ -233,6 +257,47 @@ read_tfvars_ip() {
         fi
     fi
     echo "$default_val"
+}
+
+# Generic tfvars reader (same parsing rules as read_tfvars_ip).
+read_tfvars_var() {
+    read_tfvars_ip "$1" "$2"
+}
+
+# Proxmox connection defaults: environment variables win, then tfvars.
+PM_API_URL="${PM_API_URL:-$(read_tfvars_var pm_api_url "")}"
+PM_NODE="${PM_NODE:-$(read_tfvars_var pm_node "")}"
+PM_STORAGE="${PM_STORAGE:-$(read_tfvars_var pm_storage local)}"
+PM_SSH_USER="${PM_SSH_USER:-$(read_tfvars_var pm_ssh_user root)}"
+PM_NETWORK_BRIDGE="${PM_NETWORK_BRIDGE:-$(read_tfvars_var pm_network_bridge vmbr0)}"
+
+# Host part of PM_API_URL (e.g. https://192.168.100.200:8006/ -> 192.168.100.200)
+pve_ssh_host() {
+    echo "${PM_SSH_HOST:-$(echo "${PM_API_URL:-}" | sed -E 's|https?://||; s|:.*$||; s|/.*$||')}"
+}
+
+# SSH to the Proxmox host: prefer existing key auth, fall back to sshpass
+# when a password is available. Returns 255 when neither works.
+_PVE_SSH_MODE=""
+pve_ssh() {
+    local host user pass
+    host="$(pve_ssh_host)"
+    user="${PM_SSH_USER:-root}"
+    pass="${PM_PASSWORD:-${PM_PASSWD:-}}"
+    if [[ -z "${_PVE_SSH_MODE}" ]]; then
+        if ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no "${user}@${host}" true 2>/dev/null; then
+            _PVE_SSH_MODE="key"
+        elif [[ -n "$pass" ]] && command -v sshpass >/dev/null 2>&1; then
+            _PVE_SSH_MODE="pass"
+        else
+            _PVE_SSH_MODE="none"
+        fi
+    fi
+    case "$_PVE_SSH_MODE" in
+        key)  ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no "${user}@${host}" "$@" ;;
+        pass) sshpass -p "$pass" ssh -o ConnectTimeout=10 -o StrictHostKeyChecking=no "${user}@${host}" "$@" ;;
+        *)    return 255 ;;
+    esac
 }
 
 # Default IPs per platform/environment (matching the tfvars files)
@@ -822,13 +887,14 @@ init_pve_preflight() {
         exit 1
     fi
 
-    ensure_pm_creds
+    ensure_pm_creds || exit 1
 
     local api_url pm_host api_port token_id token_secret
     api_url="${PM_API_URL:-https://192.168.100.200:8006/}"
-    pm_host="$(echo "$api_url" | sed -E 's|https?://||; s|:.*/$||; s|/$||')"
-    api_port="$(echo "$api_url" | grep -oE ':[0-9]+' | tr -d ':' || true)"
-    api_port="${api_port:-8006}"
+    api_url="${api_url%/}/"
+    pm_host="$(pve_ssh_host)"
+    api_port="$(echo "$api_url" | sed -E 's|^https?://[^:/]+:([0-9]+).*|\1|')"
+    [[ "$api_port" =~ ^[0-9]+$ ]] || api_port="8006"
     token_id="${PM_API_TOKEN_ID:-${PM_USER}}"
     token_secret="${PM_API_TOKEN_SECRET:-${PM_PASSWD}}"
 
@@ -841,7 +907,9 @@ init_pve_preflight() {
     # --- Check 1: HTTP connectivity ------------------------------------------------
     echo "[1/7] API reachability (${api_url})"
     local http_code
-    http_code=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 5 "${api_url}api2/json/version" 2>/dev/null || echo "000")
+    # Proxmox uses a self-signed certificate by default — always use -k, the same
+    # way the provider does (pm_tls_insecure = true).
+    http_code=$(curl -k -sS -o /dev/null -w "%{http_code}" --max-time 5 "${api_url}api2/json/version" 2>/dev/null || echo "000")
     if [[ "$http_code" == "200" || "$http_code" == "401" || "$http_code" == "403" ]]; then
         echo "    ✅ OK  (HTTP ${http_code})"
     elif [[ "$http_code" == "000" ]]; then
@@ -862,18 +930,23 @@ init_pve_preflight() {
         echo "    ❌ MISSING — set PM_API_TOKEN_SECRET (preferred) or PM_PASSWD" >&2
         echo "    Recommended (create token on Proxmox):"
         echo "      pveum token add root@pam astroterra --comment \"Terraform $(date +%F)\""
-        echo "      export PM_API_TOKEN_ID=root@pam!astroterra=UUID"
+        echo "      export PM_API_TOKEN_ID=root@pam!astroterra"
         echo "      export PM_API_TOKEN_SECRET=<the-secret-value>"
     else
-        local auth_result
-        auth_result=$(curl -sS --max-time 5 \
+        # NOTE: /access/ticket is meaningless for token auth (returns data:null).
+        # /version is an authenticated endpoint, so HTTP 200 proves the token works.
+        local auth_code auth_body
+        auth_code=$(curl -k -sS -o /dev/null -w "%{http_code}" --max-time 5 \
             -H "Authorization: PVEAPIToken=${token_id}=${token_secret}" \
-            "${api_url}api2/json/access/ticket" 2>/dev/null | head -c 200 || true)
-        if echo "$auth_result" | grep -qi '"data"'; then
+            "${api_url}api2/json/version" 2>/dev/null || echo "000")
+        if [[ "$auth_code" == "200" ]]; then
             echo "    ✅ OK  (token authenticated as ${token_id})"
         else
-            echo "    ⚠️  Auth may be invalid — response:"
-            echo "    $auth_result" | head -3
+            auth_body=$(curl -k -sS --max-time 5 \
+                -H "Authorization: PVEAPIToken=${token_id}=${token_secret}" \
+                "${api_url}api2/json/version" 2>/dev/null | head -c 200 || true)
+            echo "    ⚠️  Auth may be invalid (HTTP ${auth_code}) — response:"
+            echo "    ${auth_body:-<empty>}"
             echo "    Continuing anyway; Terraform init will surface real errors."
         fi
     fi
@@ -881,81 +954,87 @@ init_pve_preflight() {
 
     # --- Check 3: Storage pools -----------------------------------------------------
     echo "[3/7] Storage pools"
-    local storage_json
-    storage_json=$(curl -sS --max-time 5 \
+    local storage_json storage_names
+    storage_json=$(curl -k -sS --max-time 5 \
         -H "Authorization: PVEAPIToken=${token_id}=${token_secret}" \
         "${api_url}api2/json/storage" 2>/dev/null || true)
-    local has_local has_content
-    has_local=$(echo "$storage_json" | python3 -c "
+    storage_names=$(echo "$storage_json" | python3 -c "
 import json, sys
 try:
     d = json.load(sys.stdin)
-    names = [x.get('storage','') for x in (d.get('data') or [])]
-    print(','.join(names))
-except: print('')
+    print(','.join(x.get('storage','') for x in (d.get('data') or [])))
+except Exception:
+    print('')
 " 2>/dev/null || true)
-    if echo "$has_local" | grep -q '^local'; then
-        echo "    ✅ Storage pool 'local' present (also available: ${has_local})"
+    if [[ ",${storage_names}," == *",${PM_STORAGE},"* ]]; then
+        echo "    ✅ Storage pool '${PM_STORAGE}' present (available: ${storage_names})"
     else
-        echo "    ❌ MISSING storage pool 'local'" >&2
+        echo "    ❌ MISSING storage pool '${PM_STORAGE}' (available: ${storage_names:-none})" >&2
         echo "    Create it (on PVE node):"
-        echo "      pvesm add dir local -path /var/lib/vz"
+        echo "      pvesm add dir ${PM_STORAGE} -path /var/lib/vz"
     fi
     echo ""
 
-    # --- Check 4: Network bridge vmbr0 ----------------------------------------------
-    echo "[4/7] Network bridge 'vmbr0'"
-    local ssh_br=""
-    ssh_br=$(ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no \
-        "${pm_ssh_user:-root}@${pm_host}" \
-        "ip -o link show vmbr0 2>/dev/null | awk -F': ' '{print \$2}' | head -1" 2>/dev/null || true)
-    if [[ -n "$ssh_br" && "$ssh_br" != "lo" ]]; then
-        local vmbr_ip
-        vmbr_ip=$(ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no \
-            "${pm_ssh_user:-root}@${pm_host}" \
-            "ip -4 addr show vmbr0 2>/dev/null | grep 'inet ' | awk '{print \$2}' | head -1 || echo unknown" \
-            2>/dev/null || true)
-        vmbr_ip="${vmbr_ip:-unknown}"
-        echo "    ✅ vmbr0 exists  (${vmbr_ip})"
+    # --- Check 4: Network bridge -----------------------------------------------------
+    echo "[4/7] Network bridge '${PM_NETWORK_BRIDGE}'"
+    local bridge_info
+    bridge_info=$(curl -k -sS --max-time 5 \
+        -H "Authorization: PVEAPIToken=${token_id}=${token_secret}" \
+        "${api_url}api2/json/nodes/${PM_NODE}/network" 2>/dev/null | python3 -c "
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    for n in (d.get('data') or []):
+        if n.get('iface') == '${PM_NETWORK_BRIDGE}':
+            print(n.get('address') or n.get('cidr') or 'configured')
+            break
+except Exception:
+    pass
+" 2>/dev/null || true)
+    if [[ -n "$bridge_info" ]]; then
+        echo "    ✅ ${PM_NETWORK_BRIDGE} exists  (${bridge_info})"
     else
-        echo "    ❌ 'vmbr0' not found (checked via SSH '${pm_ssh_user:-root}@${pm_host}')" >&2
-        echo "    Configure in /etc/network/interfaces on the Proxmox node:"
-        cat <<'EOFBRIDGE'
-    auto vmbr0
-    iface vmbr0 inet static
-        address 192.168.100.200/24   # ← adjust to your host IP
-        gateway 192.168.100.1
-        bridge-ports enp1s0           # ← your physical NIC name
-        bridge-stp off
-        bridge-fd 0
-EOFBRIDGE
+        echo "    ⚠️  '${PM_NETWORK_BRIDGE}' not reported by the API for node '${PM_NODE}'"
+        echo "    If Terraform apply reports a missing bridge, check /etc/network/interfaces on the PVE node."
     fi
     echo ""
 
     # --- Check 5: Snippets directory -----------------------------------------------
     echo "[5/7] Snippets directory (/var/lib/vz/snippets)"
-    local snippets_ok=false
-    snippets_ok=$(ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no \
-        "${pm_ssh_user:-root}@${pm_host}" \
-        "test -d /var/lib/vz/snippets && echo yes || echo no" 2>/dev/null || echo "no")
+    local snippets_ok="no"
+    snippets_ok=$(pve_ssh "test -d /var/lib/vz/snippets && echo yes || echo no" 2>/dev/null || echo "no")
     if [[ "$snippets_ok" == "yes" ]]; then
         echo "    ✅ /var/lib/vz/snippets exists"
     else
-        echo "    ⚠️  /var/lib/vz/snippets missing (used when cicustom user-data needed)"
+        echo "    ⚠️  /var/lib/vz/snippets missing (only needed when a cicustom user-data snippet is used)"
         echo "    Fix (on PVE node): sudo mkdir -p /var/lib/vz/snippets"
     fi
     echo ""
 
     # --- Check 6: Cloud-init template -----------------------------------------------
     local template_name="ubuntu-${UBUNTU_VERSION}-cloudinit-template"
+
+    _find_template_vmid() {
+        curl -k -sS --max-time 5 \
+            -H "Authorization: PVEAPIToken=${token_id}=${token_secret}" \
+            "${api_url}api2/json/nodes/${PM_NODE}/qemu" 2>/dev/null | python3 -c "
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    for x in (d.get('data') or []):
+        if x.get('name') == '${template_name}' and int(x.get('template', 0)) == 1:
+            print(x.get('vmid', ''))
+            break
+except Exception:
+    pass
+" 2>/dev/null || true
+    }
+
     echo "[6/7] Cloud-init template '${template_name}'"
-    local tmpl_exists=false
-    tmpl_exists=$(ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no \
-        "${pm_ssh_user:-root}@${pm_host}" \
-        "qm list 2>/dev/null | grep -i '${template_name}' | awk '{print \$NF}' | head -1" \
-        2>/dev/null || true)
-    if [[ -n "$tmpl_exists" ]]; then
-        echo "    ✅ Template found  (ID $(qm list 2>/dev/null | grep -i 'ubuntu-${UBUNTU_VERSION}' | head -1))"
+    local tmpl_id
+    tmpl_id="$(_find_template_vmid)"
+    if [[ -n "$tmpl_id" ]]; then
+        echo "    ✅ Template found  (VMID ${tmpl_id})"
     else
         echo "    ❌ Template NOT FOUND" >&2
         echo ""
@@ -965,32 +1044,36 @@ EOFBRIDGE
         echo "      See environments/remote/preconditions.md §Manual one-liner"
         echo ""
         echo "    Option B — let tf.sh create it automatically (--auto-create-template):"
-        echo "      ./tf.sh remote init-pve --auto-create-template"
-        echo "      (Requires passwordless root SSH or PM_PASSWORD set)"
+        echo "      ./tf.sh remote ${ENV} --ubuntu-version=${UBUNTU_VERSION} init-pve --auto-create-template"
+        echo "      (Requires root SSH keys or PM_PASSWD; sshpass is needed only for password auth)"
         if [[ "$auto_create_template" == "true" ]]; then
             echo ""
             echo "    → Running auto-creation now..."
-            _create_cloudinit_template_on_host "$pm_host" || {
+            if _create_cloudinit_template_on_host; then
+                tmpl_id="$(_find_template_vmid)"
+                if [[ -n "$tmpl_id" ]]; then
+                    echo "    ✅ Template created successfully (VMID ${tmpl_id})."
+                else
+                    echo "    ⚠️  Creation finished but the template is not visible via the API yet." >&2
+                fi
+            else
                 echo ""
                 echo "    Auto-creation failed. Falling back to manual steps above." >&2
                 return 1
-            }
-            echo "    ✅ Template created successfully."
+            fi
         fi
     fi
     echo ""
 
     # --- Check 7: Optional — SSH reachability for snippet upload --------------------
     echo "[7/7] SSH reachability (for optional snippet upload)"
-    local ssh_ok=false
-    ssh_ok=$(ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no \
-        "${pm_ssh_user:-root}@${pm_host}" \
-        "echo ok" 2>/dev/null || true)
+    local ssh_ok=""
+    ssh_ok=$(pve_ssh "echo ok" 2>/dev/null || true)
     if [[ "$ssh_ok" == "ok" ]]; then
-        echo "    ✅ SSH login works as '${pm_ssh_user:-root}@${pm_host}'"
+        echo "    ✅ SSH login works as '${PM_SSH_USER:-root}@${pm_host}'"
         echo "       (snippet upload will work when cicustom user-data is needed)"
     else
-        echo "    ⚠️  SSH unreachable as '${pm_ssh_user:-root}@${pm_host}'"
+        echo "    ⚠️  SSH unreachable as '${PM_SSH_USER:-root}@${pm_host}'"
         echo "       The null_resource that uploads cicustom snippets won't run."
         echo "       If you don't use tailscale/dnsmasq, this is harmless."
     fi
@@ -999,86 +1082,105 @@ EOFBRIDGE
     echo "============================================================"
     echo " Pre-flight complete."
     echo " When all ❌ items are resolved, run:"
-    echo "   ./tf.sh remote <env> apply"
+    echo "   ./tf.sh remote ${ENV} plan"
     echo "============================================================"
     echo ""
 }
 
-# Internal helper: create the cloud-init template on a Proxmox node via SSH.
+# Internal helper: create the cloud-init template on the Proxmox node via SSH.
+# The setup script runs ON the PVE host (bash -s over SSH), so qm/pvesm are
+# available and no fragile nested quoting is needed.
 _create_cloudinit_template_on_host() {
-    local host="$1"
-    local tmp_script="/tmp/op/_pve_setup_tmpl_$$ .sh"
     local ubuntu_ver="${UBUNTU_VERSION}"
     local template_name="ubuntu-${ubuntu_ver}-cloudinit-template"
     local iso_name="ubuntu-${ubuntu_ver}-server-cloudimg-amd64.img"
     local iso_url="https://cloud-images.ubuntu.com/releases/${ubuntu_ver}/release/${iso_name}"
-    # Use PM_STORAGE (default: local) for both cloud-init ISO and disk import
     local pm_storage="${PM_STORAGE:-local}"
+    local bridge="${PM_NETWORK_BRIDGE:-vmbr0}"
 
-    # Build an SSH command string once; used by each remote step.
-    local ssh_base="ssh -o BatchMode=yes -o ConnectTimeout=60 -o StrictHostKeyChecking=no ${host}"
-    if [[ -n "${PM_PASSWORD:-}" ]]; then
-        if ! command -v sshpass &>/dev/null; then
-            echo "    ERROR: sshpass not installed (needed for password-based SSH)." >&2
-            echo "    Install with: sudo apt-get install -y sshpass" >&2
-            return 1
-        fi
-        ssh_base="sshpass -p '${PM_PASSWORD}' ${ssh_base}"
+    if ! pve_ssh true 2>/dev/null; then
+        echo "    ERROR: cannot SSH to the Proxmox host (key auth failed and no usable PM_PASSWD/sshpass)." >&2
+        echo "    Fix: add your key to root@$(pve_ssh_host) or install sshpass and export PM_PASSWD." >&2
+        return 1
     fi
 
-    cat >"$tmp_script" <<SETUPEOF
-#!/bin/bash
+    echo "    Creating '${template_name}' on node '${PM_NODE}' (storage=${pm_storage}, bridge=${bridge})..."
+    pve_ssh bash -s -- "$ubuntu_ver" "$template_name" "$iso_name" "$iso_url" "$pm_storage" "$bridge" <<'REMOTE_SETUP'
 set -euo pipefail
-HOST="${host}"
-SSH="ssh -o BatchMode=yes -o ConnectTimeout=60 -o StrictHostKeyChecking=no \${HOST}"
-if [[ -n "${PM_PASSWORD:-}" ]]; then
-    SSH="sshpass -p '${PM_PASSWORD}' \${SSH}"
-fi
+ver="$1"
+template_name="$2"
+iso_name="$3"
+iso_url="$4"
+pm_storage="$5"
+bridge="$6"
 
-# Check if VM 9000 already exists (and is a template)
-existing_vmid=\$(\${SSH} 'qm list 2>/dev/null | awk '"'"'/^9000/ {print $1}'"'"'' 2>/dev/null || echo "")
-if [[ -n "\${existing_vmid}" ]]; then
-    is_template=\$(\${SSH} 'qm config 9000 2>/dev/null | grep -q "^template:" && echo yes || echo no' 2>/dev/null || echo no)
-    if [[ "\${is_template}" == "yes" ]]; then
-        echo "Template VM 9000 already exists and is a template. Skipping creation."
-        echo "TEMPLATE_READY"
+# Idempotent: exact-name match first.
+existing=$(qm list 2>/dev/null | awk -v n="$template_name" '$2 == n {print $1; exit}')
+if [[ -n "${existing}" ]]; then
+    is_template=$(qm config "$existing" 2>/dev/null | grep -q '^template: 1' && echo yes || echo no)
+    if [[ "$is_template" == "yes" ]]; then
+        echo "    Template '${template_name}' already exists (VMID ${existing})."
         exit 0
-    else
-        echo "VM 9000 exists but is not a template. Removing..."
-        \${SSH} 'qm stop 9000 2>/dev/null; qm destroy 9000 --purge 2>/dev/null' || true
     fi
+    echo "    ERROR: VMID ${existing} is named '${template_name}' but is not a template." >&2
+    echo "    Destroy it first: qm destroy ${existing} --purge" >&2
+    exit 1
 fi
 
-echo "[setup] downloading Ubuntu ${ubuntu_ver} cloud image ..."
-\${SSH} 'wget -qO /tmp/${iso_name} ${iso_url} && echo done-download' \
-    || { echo "  download failed" >&2; exit 1; }
+# Pick a free VMID in the 9000-9099 template range.
+vmid=""
+for id in $(seq 9000 9099); do
+    if ! qm config "$id" >/dev/null 2>&1; then
+        vmid="$id"
+        break
+    fi
+done
+if [[ -z "$vmid" ]]; then
+    echo "    ERROR: no free VMID in 9000-9099." >&2
+    exit 1
+fi
 
-echo "[setup] creating VM 9000 ..."
-\${SSH} 'qm create 9000 --memory 2048 --core 2 --sockets 1 --cpu host \
-    --name ${template_name} --net0 virtio,bridge=vmbr0 \
-    --scsihw virtio-scsi-single' \
-    || { echo "  qm create failed" >&2; exit 1; }
+tmp_img="/var/tmp/${iso_name}"
+cleanup() { rm -f "$tmp_img"; }
+trap cleanup EXIT
 
-echo "[setup] importing disk to ${pm_storage} ..."
-\${SSH} 'qm importdisk 9000 /tmp/${iso_name} ${pm_storage} && rm -f /tmp/${iso_name}' \
-    || { echo "  importdisk failed" >&2; exit 1; }
+echo "    Downloading ${iso_name} (Ubuntu ${ver})..."
+if ! wget -q -O "$tmp_img" "$iso_url"; then
+    echo "    wget failed, trying curl..." >&2
+    curl -fsSL -o "$tmp_img" "$iso_url"
+fi
 
-echo "[setup] configuring cloud-init CD, serial console, boot order, template ..."
-\${SSH} 'qm set 9000 --ide2 ${pm_storage}:cloudinit && \
-    qm set 9000 --scsi0 ${pm_storage}:vm-9000-disk-0 && \
-    qm set 9000 --boot order=scsi0 && \
-    qm set 9000 --serial0 socket --vga serial0 && \
-    qm template 9000 && \
-    echo TEMPLATE_READY' \
-    || { echo "  template setup failed" >&2; exit 1; }
+echo "    Creating VM ${vmid}..."
+qm create "$vmid" \
+    --name "$template_name" \
+    --description "AstroLumina Ubuntu ${ver} cloud-init template (auto-created by tf.sh)" \
+    --memory 2048 --cores 2 --sockets 1 --cpu host \
+    --net0 "virtio,bridge=${bridge}" \
+    --scsihw virtio-scsi-single \
+    --ostype l26 --agent enabled=1
 
-echo "Template ${template_name} created (VM 9000)."
-SETUPEOF
-    chmod +x "$tmp_script"
-    bash "$tmp_script"
-    local rc=$?
-    rm -f "$tmp_script"
-    return $rc
+echo "    Importing disk into '${pm_storage}' (this takes a moment)..."
+qm importdisk "$vmid" "$tmp_img" "$pm_storage" --format qcow2
+
+# Attach whatever volume importdisk created (unusedN line), without assuming
+# a storage-specific volume name.
+disk=$(qm config "$vmid" | sed -nE 's/^unused[0-9]+: (.*)$/\1/p' | head -1)
+if [[ -z "$disk" ]]; then
+    echo "    ERROR: could not detect the imported disk (no unusedN volume)." >&2
+    qm config "$vmid" >&2
+    exit 1
+fi
+
+echo "    Configuring cloud-init drive, console and boot order..."
+qm set "$vmid" \
+    --scsi0 "$disk" \
+    --ide2 "${pm_storage}:cloudinit" \
+    --boot order=scsi0 \
+    --serial0 socket --vga serial0
+
+qm template "$vmid"
+echo "    Template '${template_name}' created (VMID ${vmid})."
+REMOTE_SETUP
 }
 
 # -------------------------------------------------------
@@ -1127,7 +1229,7 @@ upload_iso() {
         return 1
     fi
 
-    local api_url="${PM_API_URL}"
+    local api_url="${PM_API_URL%/}/"
     local token_id="${PM_API_TOKEN_ID}"
     local token_secret="${PM_API_TOKEN_SECRET}"
 
@@ -1191,7 +1293,7 @@ create_template() {
     ensure_pm_creds || return 1
 
     local template_name="ubuntu-${UBUNTU_VERSION}-cloudinit-template"
-    local api_url="${PM_API_URL}"
+    local api_url="${PM_API_URL%/}/"
     local token_id="${PM_API_TOKEN_ID}"
     local token_secret="${PM_API_TOKEN_SECRET}"
 
@@ -1220,7 +1322,7 @@ except:
     fi
 
     echo "Creating Ubuntu ${UBUNTU_VERSION} cloud-init template on Proxmox node '${PM_NODE}'..."
-    _create_cloudinit_template_on_host "${PM_NODE}" || {
+    _create_cloudinit_template_on_host || {
         echo "ERROR: Template creation failed" >&2
         return 1
     }
@@ -1252,16 +1354,16 @@ case ${1:-} in
     "apply")
         ensure_tailscale_vars || exit 1
         ensure_pm_creds
-        terraform -chdir="$TF_DIR" apply -auto-approve -var="pm_template=ubuntu-${UBUNTU_VERSION}-cloudinit-template" || exit 1
+        terraform -chdir="$TF_DIR" apply -auto-approve "${TFVARS_ARGS[@]}" "${VERSION_VAR_ARGS[@]}" || exit 1
         wait_all_vms "${2:-$WAIT_TIMEOUT_DEFAULT}" || exit 1
         ;;
     "plan")
         ensure_tailscale_vars || exit 1
         ensure_pm_creds
-        terraform -chdir="$TF_DIR" plan -var="pm_template=ubuntu-${UBUNTU_VERSION}-cloudinit-template"
+        terraform -chdir="$TF_DIR" plan "${TFVARS_ARGS[@]}" "${VERSION_VAR_ARGS[@]}"
         ;;
     "destroy")
-        terraform -chdir="$TF_DIR" destroy -auto-approve
+        terraform -chdir="$TF_DIR" destroy -auto-approve "${TFVARS_ARGS[@]}" "${VERSION_VAR_ARGS[@]}"
         ;;
     "start")
         start_vms || exit 1
@@ -1286,7 +1388,7 @@ case ${1:-} in
         status_vms
         ;;
     "init-pve")
-        init_pve_preflight "${2:-}" "${3:-}"
+        init_pve_preflight "$@"
         ;;
     "download-iso")
         download_iso

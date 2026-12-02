@@ -7,7 +7,7 @@ ssh_password = "ubuntu"
 
 # VM sizing: CP = 4GB RAM / 2 vCPU, Workers = 3GB RAM / 2 vCPU
 cp_vcpu      = 2
-cp_memory_mb = 4096
+cp_memory_mb = 3072
 cp_disk_gb   = 30
 
 worker_vcpu      = 2

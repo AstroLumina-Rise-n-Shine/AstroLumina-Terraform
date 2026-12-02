@@ -6,8 +6,9 @@ terraform {
 
   required_providers {
     proxmox = {
-      source  = "telmate/proxmox"
-      version = ">= 2.9.14"
+      source = "telmate/proxmox"
+      # Pinned: 2.9.12+ require VM.Monitor, removed in Proxmox VE 9.
+      version = "= 2.9.11"
     }
   }
 
@@ -39,7 +40,9 @@ provider "proxmox" {
   #   PM_OTP           -> OTP token (optional, for 2FA)
   #
   # tf.sh sets them automatically when invoking terraform for remote.
-  pm_api_url      = var.pm_api_url
+  # telmate/proxmox 2.x expects the full API base (…/api2/json), not just
+  # the host root. Accept the user-friendly form from tfvars/env and normalize.
+  pm_api_url      = "${trimsuffix(var.pm_api_url, "/")}/api2/json"
   pm_tls_insecure = true
   # Maximum timeout for long-running operations (VM creation + cloud-init).
   pm_timeout = 600
