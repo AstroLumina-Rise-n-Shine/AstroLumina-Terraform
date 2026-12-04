@@ -72,7 +72,7 @@ variable "pm_node" {
 }
 
 variable "pm_storage" {
-  description = "Storage pool used for disks and cloud-init disk"
+  description = "Storage pool used for VM disks, cloud-init drive and snippets"
   type        = string
 }
 
@@ -82,19 +82,16 @@ variable "pm_network_bridge" {
 }
 
 variable "pm_ssh_user" {
-  description = "SSH user on the Proxmox node (for uploading cloud-init snippet via null_resource)"
+  description = "SSH user on the Proxmox node (used to upload cloud-init snippets)"
   type        = string
+  default     = "root"
 }
 
 variable "pm_password" {
-  description = "Password for the Proxmox SSH user (for null_resource file upload). Optional if using SSH keys."
+  description = "SSH password for the Proxmox node (used to upload cloud-init snippets when ssh-agent is unavailable)"
   type        = string
+  default     = ""
   sensitive   = true
-}
-
-variable "pm_template" {
-  description = "Name of the cloud-init ready VM template to clone (must exist on the Proxmox node)"
-  type        = string
 }
 
 # Ubuntu version for base image / template (24.04 or 26.04)

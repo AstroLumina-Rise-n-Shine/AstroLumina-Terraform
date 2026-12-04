@@ -40,5 +40,3 @@ pm_node           = "danel"
 pm_storage        = "local"
 pm_network_bridge = "vmbr0"
 pm_ssh_user       = "root"
-pm_password       = "" # set via PM_PASSWORD env var in tf.sh or fill in here
-pm_template       = "ubuntu-24.04-cloudinit-template"

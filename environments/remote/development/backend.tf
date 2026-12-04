@@ -2,12 +2,12 @@
 # Only the `key` differs across environments (dev/staging/prod).
 
 terraform {
-  required_version = ">= 1.0"
+  required_version = ">= 1.6"
 
   required_providers {
     proxmox = {
-      source  = "telmate/proxmox"
-      version = "= 2.9.11"
+      source  = "bpg/proxmox"
+      version = "~> 0.125"
     }
   }
 
@@ -32,17 +32,16 @@ terraform {
 }
 
 provider "proxmox" {
-  # Credentials come from environment variables at runtime, not hardcoded:
-  #   PM_API_URL       -> e.g. https://192.168.100.200:8006/
-  #   PM_USER          -> root@pam
-  #   PM_PASSWD        -> PVE account password
-  #   PM_OTP           -> OTP token (optional, for 2FA)
+  # The API token is supplied by tf.sh via PROXMOX_VE_API_TOKEN.
+  # Endpoint and SSH credentials come from the environment tfvars.
   #
-  # tf.sh sets them automatically when invoking terraform for remote.
-  # telmate/proxmox 2.x expects the full API base (…/api2/json), not just
-  # the host root. Accept the user-friendly form from tfvars/env and normalize.
-  pm_api_url      = "${trimsuffix(var.pm_api_url, "/")}/api2/json"
-  pm_tls_insecure = true
-  # Maximum timeout for long-running operations (VM creation + cloud-init).
-  pm_timeout = 600
+  # SSH is only used to upload cloud-init snippets to the node.
+  endpoint = var.pm_api_url
+  insecure = true
+
+  ssh {
+    agent    = true
+    username = var.pm_ssh_user
+    password = var.pm_password
+  }
 }

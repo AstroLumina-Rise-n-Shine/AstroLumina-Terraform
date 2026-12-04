@@ -14,7 +14,7 @@ locals {
 # VM names include environment suffix (dev/stg/prd) for uniqueness
 # ============================================================
 module "rke2_cp_01" {
-  source = "git::https://github.com/AstroLumina-Rise-n-Shine/AstroLumina-Terraform-Library.git//modules/qm_vm?ref=1.0.9"
+  source = "git::https://github.com/AstroLumina-Rise-n-Shine/AstroLumina-Terraform-Library.git//modules/qm_vm?ref=2.0.0"
 
   vm_name            = "rke2-qm-dev-cp-01"
   vcpu               = var.cp_vcpu
@@ -25,12 +25,9 @@ module "rke2_cp_01" {
   ssh_password       = var.ssh_password
   tailscale_auth_key = var.tailscale_auth_key
 
-  pm_api_url        = var.pm_api_url
   pm_node           = var.pm_node
   pm_storage        = var.pm_storage
   pm_network_bridge = var.pm_network_bridge
-  pm_ssh_user       = var.pm_ssh_user
-  pm_password       = var.pm_password
   pm_template       = local.pm_template
 
   ipv4_address = "${var.ip_cp}/${var.lan_prefix}"
@@ -46,7 +43,7 @@ module "rke2_cp_01" {
 }
 
 module "rke2_wk_01" {
-  source = "git::https://github.com/AstroLumina-Rise-n-Shine/AstroLumina-Terraform-Library.git//modules/qm_vm?ref=1.0.9"
+  source = "git::https://github.com/AstroLumina-Rise-n-Shine/AstroLumina-Terraform-Library.git//modules/qm_vm?ref=2.0.0"
 
   vm_name            = "rke2-qm-dev-wk-01"
   vcpu               = var.worker_vcpu
@@ -57,12 +54,9 @@ module "rke2_wk_01" {
   ssh_password       = var.ssh_password
   tailscale_auth_key = var.tailscale_auth_key
 
-  pm_api_url        = var.pm_api_url
   pm_node           = var.pm_node
   pm_storage        = var.pm_storage
   pm_network_bridge = var.pm_network_bridge
-  pm_ssh_user       = var.pm_ssh_user
-  pm_password       = var.pm_password
   pm_template       = local.pm_template
 
   ipv4_address = "${var.ip_w1}/${var.lan_prefix}"
@@ -78,7 +72,7 @@ module "rke2_wk_01" {
 }
 
 module "rke2_wk_02" {
-  source = "git::https://github.com/AstroLumina-Rise-n-Shine/AstroLumina-Terraform-Library.git//modules/qm_vm?ref=1.0.9"
+  source = "git::https://github.com/AstroLumina-Rise-n-Shine/AstroLumina-Terraform-Library.git//modules/qm_vm?ref=2.0.0"
 
   vm_name            = "rke2-qm-dev-wk-02"
   vcpu               = var.worker_vcpu
@@ -89,12 +83,9 @@ module "rke2_wk_02" {
   ssh_password       = var.ssh_password
   tailscale_auth_key = var.tailscale_auth_key
 
-  pm_api_url        = var.pm_api_url
   pm_node           = var.pm_node
   pm_storage        = var.pm_storage
   pm_network_bridge = var.pm_network_bridge
-  pm_ssh_user       = var.pm_ssh_user
-  pm_password       = var.pm_password
   pm_template       = local.pm_template
 
   ipv4_address = "${var.ip_w2}/${var.lan_prefix}"

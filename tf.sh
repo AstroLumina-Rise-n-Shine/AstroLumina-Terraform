@@ -143,8 +143,6 @@ if [[ "$UBUNTU_VERSION" != "24.04" && "$UBUNTU_VERSION" != "26.04" ]]; then
     echo "ERROR: Unsupported Ubuntu version: '$UBUNTU_VERSION'. Supported: 24.04, 26.04" >&2
     exit 1
 fi
-# Derive version without dots for template/image names
-UBUNTU_VERSION_NODOT="${UBUNTU_VERSION/./}"
 
 # -------------------------------------------------------
 # Per-environment tfvars = single source of truth for values.
@@ -295,7 +293,8 @@ pve_ssh() {
     fi
     case "$_PVE_SSH_MODE" in
         key)  ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no "${user}@${host}" "$@" ;;
-        pass) sshpass -p "$pass" ssh -o ConnectTimeout=10 -o StrictHostKeyChecking=no "${user}@${host}" "$@" ;;
+        # -e reads the password from SSHPASS so it never appears in argv/process listings.
+        pass) SSHPASS="$pass" sshpass -e ssh -o ConnectTimeout=10 -o StrictHostKeyChecking=no "${user}@${host}" "$@" ;;
         *)    return 255 ;;
     esac
 }
@@ -332,9 +331,9 @@ VM_WK_02_IP=$(read_tfvars_ip "ip_w2" "$DEF_W2")
 # -------------------------------------------------------
 # Proxmox credentials (remote platform only)
 # Set via env vars or .env file; never hard-coded.
-# Terraform provider reads PM_API_URL / PM_USER / PM_PASSWD
-# automatically, but we also export TF_VAR_pm_password for the
-# null_resource SSH upload inside qm_vm (optional when tailscale/dnsmasq).
+# tf.sh maps PM_* onto the bpg/proxmox provider environment:
+#   PROXMOX_VE_ENDPOINT, PROXMOX_VE_API_TOKEN, PROXMOX_VE_INSECURE
+# and the SSH credentials used for cloud-init snippet uploads.
 # ALL variables are REQUIRED — no defaults, no auto-creation.
 # Token creation is user's responsibility in Proxmox UI.
 # -------------------------------------------------------
@@ -376,12 +375,14 @@ ensure_pm_creds() {
         return 1
     fi
 
-    # Export for Terraform provider (reads PM_API_URL, PM_USER, PM_PASSWD)
+    # Map the API token onto the bpg/proxmox provider environment.
     export PM_API_URL
     export PM_USER
     export PM_PASSWD
+    export PROXMOX_VE_API_TOKEN="${PM_API_TOKEN_ID}=${PM_API_TOKEN_SECRET}"
 
-    # Passthrough to module-level variable used by null_resource SSH upload
+    # Root module variables consumed by the provider block.
+    export TF_VAR_pm_ssh_user="${PM_SSH_USER:-root}"
     export TF_VAR_pm_password="${PM_PASSWD}"
 
     _PM_CREDS_VALIDATED=1
@@ -968,6 +969,25 @@ except Exception:
 " 2>/dev/null || true)
     if [[ ",${storage_names}," == *",${PM_STORAGE},"* ]]; then
         echo "    ✅ Storage pool '${PM_STORAGE}' present (available: ${storage_names})"
+        local storage_snippets
+        storage_snippets=$(echo "$storage_json" | python3 -c "
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    for x in (d.get('data') or []):
+        if x.get('storage') == '${PM_STORAGE}':
+            print('yes' if 'snippets' in (x.get('content') or '').split(',') else 'no')
+            break
+except Exception:
+    print('unknown')
+" 2>/dev/null || true)
+        if [[ "$storage_snippets" == "yes" ]]; then
+            echo "    ✅ Storage '${PM_STORAGE}' supports snippets (cloud-init user-data)"
+        else
+            echo "    ⚠️  Storage '${PM_STORAGE}' does not advertise the 'snippets' content type." >&2
+            echo "       The bpg/proxmox provider uploads cloud-init user-data as a snippet." >&2
+            echo "       Fix: pvesm set ${PM_STORAGE} --content <existing-types>,snippets" >&2
+        fi
     else
         echo "    ❌ MISSING storage pool '${PM_STORAGE}' (available: ${storage_names:-none})" >&2
         echo "    Create it (on PVE node):"
@@ -1065,17 +1085,17 @@ except Exception:
     fi
     echo ""
 
-    # --- Check 7: Optional — SSH reachability for snippet upload --------------------
-    echo "[7/7] SSH reachability (for optional snippet upload)"
+    # --- Check 7: SSH reachability for snippet upload --------------------------------
+    echo "[7/7] SSH reachability (cloud-init snippet upload)"
     local ssh_ok=""
     ssh_ok=$(pve_ssh "echo ok" 2>/dev/null || true)
     if [[ "$ssh_ok" == "ok" ]]; then
         echo "    ✅ SSH login works as '${PM_SSH_USER:-root}@${pm_host}'"
-        echo "       (snippet upload will work when cicustom user-data is needed)"
+        echo "       (bpg/proxmox can upload cloud-init user-data snippets)"
     else
-        echo "    ⚠️  SSH unreachable as '${PM_SSH_USER:-root}@${pm_host}'"
-        echo "       The null_resource that uploads cicustom snippets won't run."
-        echo "       If you don't use tailscale/dnsmasq, this is harmless."
+        echo "    ❌ SSH unreachable as '${PM_SSH_USER:-root}@${pm_host}'" >&2
+        echo "       The provider cannot upload cloud-init user-data, so VM creation will fail." >&2
+        echo "       Fix: add your key to root@${pm_host} (or load it into ssh-agent) and/or export PM_PASSWD." >&2
     fi
     echo ""
 
@@ -1363,6 +1383,7 @@ case ${1:-} in
         terraform -chdir="$TF_DIR" plan "${TFVARS_ARGS[@]}" "${VERSION_VAR_ARGS[@]}"
         ;;
     "destroy")
+        ensure_pm_creds || exit 1
         terraform -chdir="$TF_DIR" destroy -auto-approve "${TFVARS_ARGS[@]}" "${VERSION_VAR_ARGS[@]}"
         ;;
     "start")
