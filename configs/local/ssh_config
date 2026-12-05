@@ -1,0 +1,50 @@
+Host *
+    StrictHostKeyChecking no
+    UserKnownHostsFile /dev/null
+    LogLevel ERROR
+    PreferredAuthentications publickey
+    PubkeyAuthentication yes
+
+Host 192.168.200.*
+    User ubuntu
+    IdentityFile ~/.ssh/id_ed25519
+
+# Local Development (dev)
+Host rke2-lbvrt-dev-cp-01
+    HostName 192.168.200.210
+
+Host rke2-lbvrt-dev-wk-01
+    HostName 192.168.200.211
+
+Host rke2-lbvrt-dev-wk-02
+    HostName 192.168.200.212
+
+# Local Staging (stg)
+Host rke2-lbvrt-stg-cp-01
+    HostName 192.168.200.220
+
+Host rke2-lbvrt-stg-wk-01
+    HostName 192.168.200.221
+
+Host rke2-lbvrt-stg-wk-02
+    HostName 192.168.200.222
+
+# Local Production (prd)
+Host rke2-lbvrt-prd-cp-01
+    HostName 192.168.200.230
+
+Host rke2-lbvrt-prd-wk-01
+    HostName 192.168.200.231
+
+Host rke2-lbvrt-prd-wk-02
+    HostName 192.168.200.232
+
+# Legacy hostnames (backward compatibility)
+Host rke2-cp-01
+    HostName 192.168.200.210
+
+Host rke2-wk-01
+    HostName 192.168.200.211
+
+Host rke2-wk-02
+    HostName 192.168.200.212

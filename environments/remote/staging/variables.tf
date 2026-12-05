@@ -1,0 +1,138 @@
+# RKE2 cluster on Proxmox (QM) — remote development variable definitions.
+# Values are set in variables.tfvars (one per environment).
+
+variable "ssh_pub_key" {
+  description = "SSH public key for access"
+  type        = string
+}
+
+variable "ssh_password" {
+  description = "Password for user ubuntu (plain text - hashed by cloud-init)"
+  type        = string
+}
+
+variable "tailscale_auth_key" {
+  description = "Tailscale reusable auth key (empty disables Tailscale setup)"
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "tailscale_dns" {
+  description = "Tailscale MagicDNS suffix"
+  type        = string
+}
+
+variable "environment" {
+  description = "Environment label stamped on every VM (/etc/astrolumina-environment)"
+  type        = string
+}
+
+variable "cp_vcpu" {
+  description = "Control-plane vCPU count"
+  type        = number
+}
+
+variable "cp_memory_mb" {
+  description = "Control-plane RAM in MB"
+  type        = number
+}
+
+variable "cp_disk_gb" {
+  description = "Control-plane disk in GB"
+  type        = number
+}
+
+variable "worker_vcpu" {
+  description = "Worker vCPU count (both workers)"
+  type        = number
+}
+
+variable "worker_memory_mb" {
+  description = "Worker RAM in MB (both workers)"
+  type        = number
+}
+
+variable "worker_disk_gb" {
+  description = "Worker disk in GB (both workers)"
+  type        = number
+}
+
+# -------------------------------------------------------
+# Proxmox infrastructure pointers (override in tfvars per-env if needed)
+# -------------------------------------------------------
+variable "pm_api_url" {
+  description = "Proxmox VE API endpoint"
+  type        = string
+}
+
+variable "pm_node" {
+  description = "Proxmox node name where VMs land"
+  type        = string
+}
+
+variable "pm_storage" {
+  description = "Storage pool used for VM disks, cloud-init drive and snippets"
+  type        = string
+}
+
+variable "pm_network_bridge" {
+  description = "Linux bridge for the primary NIC"
+  type        = string
+}
+
+variable "pm_ssh_user" {
+  description = "SSH user on the Proxmox node (used to upload cloud-init snippets)"
+  type        = string
+  default     = "root"
+}
+
+variable "pm_password" {
+  description = "SSH password for the Proxmox node (used to upload cloud-init snippets when ssh-agent is unavailable)"
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+# Ubuntu version for base image / template (24.04 or 26.04)
+variable "ubuntu_version" {
+  description = "Ubuntu LTS version for base image / template (24.04 or 26.04)"
+  type        = string
+  validation {
+    condition     = contains(["24.04", "26.04"], var.ubuntu_version)
+    error_message = "ubuntu_version must be '24.04' or '26.04'."
+  }
+}
+
+# ============================================================
+# Network configuration (moved from locals to variables)
+# ============================================================
+variable "lan_prefix" {
+  description = "LAN subnet prefix length (e.g., 24 for /24)"
+  type        = number
+}
+
+variable "lan_gateway" {
+  description = "LAN gateway IP address"
+  type        = string
+}
+
+variable "nameservers" {
+  description = "Comma-separated DNS nameservers for cloud-init"
+  type        = string
+}
+
+variable "ip_cp" {
+  description = "Control-plane static IP address (no CIDR suffix)"
+  type        = string
+}
+
+variable "ip_w1" {
+  description = "Worker-1 static IP address (no CIDR suffix)"
+  type        = string
+}
+
+variable "ip_w2" {
+  description = "Worker-2 static IP address (no CIDR suffix)"
+  type        = string
+}

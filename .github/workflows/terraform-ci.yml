@@ -51,16 +51,20 @@ jobs:
 
       - name: Terraform init (no backend — validation only, per environment)
         run: |
-          for env in development staging production; do
-            echo "--- $env ---"
-            terraform -chdir="environments/$env" init -backend=false
+          for platform in local remote; do
+            for env in development staging production; do
+              echo "--- $platform/$env ---"
+              terraform -chdir="environments/$platform/$env" init -backend=false
+            done
           done
 
       - name: Terraform validate (per environment)
         run: |
-          for env in development staging production; do
-            echo "--- $env ---"
-            terraform -chdir="environments/$env" validate -no-color
+          for platform in local remote; do
+            for env in development staging production; do
+              echo "--- $platform/$env ---"
+              terraform -chdir="environments/$platform/$env" validate -no-color
+            done
           done
 
   tflint:
