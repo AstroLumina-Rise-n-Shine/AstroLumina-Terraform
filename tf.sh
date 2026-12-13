@@ -430,33 +430,88 @@ check_packages() {
 # -------------------------------------------------------
 # Platform-specific bootstrap helpers
 # -------------------------------------------------------
+# Validate that a libvirt network XML file is well-formed (no sudo needed).
+# Uses xmllint when available, otherwise falls back to python3's ElementTree.
+# Prints a clear error and returns 1 when the file is missing or invalid.
+validate_network_xml() {
+    local net_xml="${1:-$SCRIPT_DIR/configs/local/network.xml}"
+    if [[ ! -f "$net_xml" ]]; then
+        echo "ERROR: network XML not found: $net_xml" >&2
+        return 1
+    fi
+    if command -v xmllint >/dev/null 2>&1; then
+        if ! xmllint --noout "$net_xml"; then
+            echo "ERROR: network XML is not well-formed: $net_xml" >&2
+            return 1
+        fi
+    else
+        if ! python3 -c 'import sys, xml.etree.ElementTree as ET; ET.parse(sys.argv[1])' "$net_xml"; then
+            echo "ERROR: network XML is not well-formed: $net_xml" >&2
+            return 1
+        fi
+    fi
+    return 0
+}
+
 # Idempotent: safe to call multiple times; checks existence before action.
+# Fails with a non-zero status when define/start/autostart cannot complete.
 ensure_network() {
     if [[ "$PLATFORM" != "local" ]]; then
         echo "network: N/A on remote (Proxmox uses vmbr0 directly)."
         return 0
     fi
 
+    local net_xml="$SCRIPT_DIR/configs/local/network.xml"
+
     # Fast path: already ensured this session
     if [[ "${_NETWORK_ENSURED:-0}" == "1" ]]; then
+        echo "network: already ensured earlier this session (skipped)."
         return 0
     fi
 
     echo "Ensuring libvirt network 'local'..."
 
-    # Check if network is defined
-    if ! sudo virsh net-info local &>/dev/null; then
-        echo "Network 'local' not defined — creating from config..."
-        sudo virsh net-define "$SCRIPT_DIR/configs/local/network.xml" || return 1
+    # Validate the XML before relying on it (catches bad MAC etc. early).
+    if ! validate_network_xml "$net_xml"; then
+        echo "ERROR: cannot proceed — fix the network XML first." >&2
+        return 1
     fi
 
-    # Check if network is active
-    if sudo virsh net-info local 2>/dev/null | grep -q "Active:.*yes"; then
-        echo "Network already active"
+    # Is the network defined?
+    if sudo virsh net-info local &>/dev/null; then
+        echo "network: 'local' already defined (skipped define)."
     else
-        echo "Starting network..."
-        sudo virsh net-start local || return 1
-        sudo virsh net-autostart local || return 1
+        echo "network: 'local' not defined — defining from $net_xml ..."
+        if ! sudo virsh net-define "$net_xml"; then
+            echo "ERROR: failed to define libvirt network 'local' from $net_xml." >&2
+            return 1
+        fi
+        echo "network: 'local' defined."
+    fi
+
+    # Is the network active?
+    if sudo virsh net-info local 2>/dev/null | grep -q "Active:.*yes"; then
+        echo "network: 'local' already active (skipped start)."
+    else
+        echo "network: starting 'local' ..."
+        if ! sudo virsh net-start local; then
+            echo "ERROR: failed to start libvirt network 'local'." >&2
+            return 1
+        fi
+        echo "network: 'local' started."
+    fi
+
+    # Ensure autostart (independent of how the network became active — a
+    # manually started network after a reboot may not be autostart-enabled).
+    if sudo virsh net-info local 2>/dev/null | grep -q "Autostart:.*yes"; then
+        echo "network: 'local' autostart already enabled."
+    else
+        echo "network: enabling autostart for 'local' ..."
+        if ! sudo virsh net-autostart local; then
+            echo "ERROR: failed to enable autostart for libvirt network 'local'." >&2
+            return 1
+        fi
+        echo "network: 'local' autostart enabled."
     fi
 
     _NETWORK_ENSURED=1
@@ -529,13 +584,47 @@ recreate_network() {
         echo "recreate-network: not applicable on remote (Proxmox bridges are managed externally)." >&2
         return 1
     fi
-    echo "Recreating libvirt network..."
+
+    local net_xml="$SCRIPT_DIR/configs/local/network.xml"
+
+    echo "Recreating libvirt network 'local' ..."
+
+    # Validate the XML before relying on it.
+    if ! validate_network_xml "$net_xml"; then
+        echo "ERROR: aborting recreate — fix the network XML first." >&2
+        return 1
+    fi
+
+    # Best-effort teardown: a missing network is not an error here.
     sudo virsh net-destroy local 2>/dev/null || true
     sudo virsh net-undefine local 2>/dev/null || true
-    sudo virsh net-define "$SCRIPT_DIR/configs/local/network.xml"
-    sudo virsh net-start local
-    sudo virsh net-autostart local
-    echo "Network recreated"
+
+    # From here on, every step must succeed.
+    if ! sudo virsh net-define "$net_xml"; then
+        echo "ERROR: 'virsh net-define' failed — network NOT recreated (fix and re-run)." >&2
+        return 1
+    fi
+    echo "network: 'local' defined."
+
+    # A freshly defined network is inactive; guard anyway in case it is
+    # already active (e.g. autostart raced us between undefine and define).
+    if sudo virsh net-info local 2>/dev/null | grep -q "Active:.*yes"; then
+        echo "network: 'local' already active after define (skipped start)."
+    else
+        if ! sudo virsh net-start local; then
+            echo "ERROR: 'virsh net-start' failed — network defined but NOT active." >&2
+            return 1
+        fi
+        echo "network: 'local' started."
+    fi
+
+    if ! sudo virsh net-autostart local; then
+        echo "ERROR: 'virsh net-autostart' failed — network active but autostart NOT set." >&2
+        return 1
+    fi
+    echo "network: 'local' autostart enabled."
+
+    echo "Network recreated (defined, active, autostart)."
 }
 
 start_vms() {
@@ -1352,9 +1441,10 @@ except:
 
 case ${1:-} in
     "init")
-        check_packages
-        ensure_network
-        init_images
+        # Fail loudly on any bootstrap step (no silent continuation).
+        check_packages || exit 1
+        ensure_network || exit 1
+        init_images || exit 1
         ensure_state_backend || exit 1
         if [[ "$PLATFORM" == "remote" ]]; then
             ensure_pm_creds || exit 1
