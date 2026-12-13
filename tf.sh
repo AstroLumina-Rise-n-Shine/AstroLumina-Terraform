@@ -91,6 +91,8 @@ TF_DIR="$ENVIRONMENTS_DIR/$ENV"
 # -------------------------------------------------------
 # Ubuntu version selection (24.04 | 26.04)
 # Priority: --ubuntu-version CLI arg > TF_UBUNTU_VERSION env var > tfvars file > default (24.04)
+# The `prerequisite` command additionally accepts --all-versions to prepare
+# 24.04 AND 26.04 in one run; all other commands operate on a single version.
 # -------------------------------------------------------
 # Read ubuntu_version from tfvars file if it exists (for current platform/env)
 read_tfvars_ubuntu_version() {
@@ -110,7 +112,8 @@ read_tfvars_ubuntu_version() {
 TFVARS_UBUNTU_VERSION=$(read_tfvars_ubuntu_version) || TFVARS_UBUNTU_VERSION=""
 UBUNTU_VERSION="${TF_UBUNTU_VERSION:-${TFVARS_UBUNTU_VERSION:-24.04}}"
 
-# Parse --ubuntu-version flag early and remove it from args
+# Parse --ubuntu-version / --all-versions flags early and remove them from args
+ALL_VERSIONS="false"
 UBUNTU_ARGS=()
 i=1
 while [[ $i -le $# ]]; do
@@ -127,6 +130,9 @@ while [[ $i -le $# ]]; do
                 echo "ERROR: --ubuntu-version requires a value" >&2
                 exit 1
             fi
+            ;;
+        --all-versions)
+            ALL_VERSIONS="true"
             ;;
         *)
             UBUNTU_ARGS+=("$arg")
@@ -520,22 +526,26 @@ ensure_network() {
 
 # Idempotent: downloads base image and converts to qcow2 only if missing.
 # Uses cached success state per Ubuntu version to avoid redundant checks.
+# Optional argument: Ubuntu version to prepare (default: $UBUNTU_VERSION).
 init_images() {
     if [[ "$PLATFORM" != "local" ]]; then
         echo "images: N/A on remote (Proxmox manages templates/storage pools)."
         return 0
     fi
 
+    local ubuntu_ver="${1:-$UBUNTU_VERSION}"
+
     # Fast path: already ensured this version this session
-    local cache_key="_IMAGES_ENSURED_${UBUNTU_VERSION//./_}"
+    local cache_key="_IMAGES_ENSURED_${ubuntu_ver//./_}"
     if [[ "${!cache_key:-0}" == "1" ]]; then
+        echo "images: ubuntu ${ubuntu_ver} already prepared this session (skipped)."
         return 0
     fi
 
     local libvirt_img_path="/var/lib/libvirt/images"
-    local base_image="${libvirt_img_path}/ubuntu-${UBUNTU_VERSION}-server-cloudimg-amd64.img"
-    local base_image_url="https://cloud-images.ubuntu.com/releases/${UBUNTU_VERSION}/release/ubuntu-${UBUNTU_VERSION}-server-cloudimg-amd64.img"
-    local qcow2_image="${libvirt_img_path}/ubuntu-${UBUNTU_VERSION}.qcow2"
+    local base_image="${libvirt_img_path}/ubuntu-${ubuntu_ver}-server-cloudimg-amd64.img"
+    local base_image_url="https://cloud-images.ubuntu.com/releases/${ubuntu_ver}/release/ubuntu-${ubuntu_ver}-server-cloudimg-amd64.img"
+    local qcow2_image="${libvirt_img_path}/ubuntu-${ubuntu_ver}.qcow2"
 
     # Ensure directory exists with correct permissions
     if [[ ! -d "$libvirt_img_path" ]]; then
@@ -547,21 +557,21 @@ init_images() {
     # Download base image if missing
     if [[ ! -f "$base_image" ]]; then
         echo "Base image not found at $base_image"
-        echo "Downloading Ubuntu ${UBUNTU_VERSION}..."
+        echo "Downloading Ubuntu ${ubuntu_ver}..."
         sudo wget -O "$base_image" "$base_image_url" || {
-            echo "ERROR: Failed to download Ubuntu ${UBUNTU_VERSION}" >&2
+            echo "ERROR: Failed to download Ubuntu ${ubuntu_ver}" >&2
             return 1
         }
         sudo chmod 644 "$base_image"
         sudo chown libvirt-qemu:kvm "$base_image"
         echo "...Download complete"
     else
-        echo "Base image already exists: $base_image"
+        echo "Base image already exists: $base_image (skipped download)"
     fi
 
     # Convert to qcow2 if missing
     if [[ ! -f "$qcow2_image" ]]; then
-        echo "Ubuntu ${UBUNTU_VERSION} QCOW2 image not found at $qcow2_image"
+        echo "Ubuntu ${ubuntu_ver} QCOW2 image not found at $qcow2_image"
         echo "Converting IMG to QCOW2..."
         sudo qemu-img convert -O qcow2 "$base_image" "$qcow2_image" || {
             echo "ERROR: Failed to convert image" >&2
@@ -571,7 +581,7 @@ init_images() {
         sudo chown libvirt-qemu:kvm "$qcow2_image"
         echo "...Done"
     else
-        echo "QCOW2 image already exists: $qcow2_image"
+        echo "QCOW2 image already exists: $qcow2_image (skipped convert)"
     fi
 
     # Mark as done for this version
@@ -1199,6 +1209,10 @@ except Exception:
 # Internal helper: create the cloud-init template on the Proxmox node via SSH.
 # The setup script runs ON the PVE host (bash -s over SSH), so qm/pvesm are
 # available and no fragile nested quoting is needed.
+#
+# Template VMIDs are version-specific so multiple Ubuntu versions can
+# coexist on one node: 24.04 -> 9000 (kept for backward compatibility),
+# 26.04 -> 9001. Unknown versions fall back to the first free ID in 9000-9099.
 _create_cloudinit_template_on_host() {
     local ubuntu_ver="${UBUNTU_VERSION}"
     local template_name="ubuntu-${ubuntu_ver}-cloudinit-template"
@@ -1206,6 +1220,12 @@ _create_cloudinit_template_on_host() {
     local iso_url="https://cloud-images.ubuntu.com/releases/${ubuntu_ver}/release/${iso_name}"
     local pm_storage="${PM_STORAGE:-local}"
     local bridge="${PM_NETWORK_BRIDGE:-vmbr0}"
+    local preferred_vmid=""
+    case "$ubuntu_ver" in
+        24.04) preferred_vmid="9000" ;;
+        26.04) preferred_vmid="9001" ;;
+        *)     preferred_vmid="" ;;
+    esac
 
     if ! pve_ssh true 2>/dev/null; then
         echo "    ERROR: cannot SSH to the Proxmox host (key auth failed and no usable PM_PASSWD/sshpass)." >&2
@@ -1214,7 +1234,7 @@ _create_cloudinit_template_on_host() {
     fi
 
     echo "    Creating '${template_name}' on node '${PM_NODE}' (storage=${pm_storage}, bridge=${bridge})..."
-    pve_ssh bash -s -- "$ubuntu_ver" "$template_name" "$iso_name" "$iso_url" "$pm_storage" "$bridge" <<'REMOTE_SETUP'
+    pve_ssh bash -s -- "$ubuntu_ver" "$template_name" "$iso_name" "$iso_url" "$pm_storage" "$bridge" "$preferred_vmid" <<'REMOTE_SETUP'
 set -euo pipefail
 ver="$1"
 template_name="$2"
@@ -1222,6 +1242,7 @@ iso_name="$3"
 iso_url="$4"
 pm_storage="$5"
 bridge="$6"
+preferred_vmid="${7:-}"
 
 # Idempotent: exact-name match first.
 existing=$(qm list 2>/dev/null | awk -v n="$template_name" '$2 == n {print $1; exit}')
@@ -1236,18 +1257,26 @@ if [[ -n "${existing}" ]]; then
     exit 1
 fi
 
-# Pick a free VMID in the 9000-9099 template range.
+# Pick a VMID: prefer the version-specific slot (24.04->9000, 26.04->9001)
+# when it is free, otherwise scan 9000-9099 for the first free ID. This lets
+# multiple Ubuntu versions coexist on one node without colliding.
 vmid=""
-for id in $(seq 9000 9099); do
-    if ! qm config "$id" >/dev/null 2>&1; then
-        vmid="$id"
-        break
-    fi
-done
-if [[ -z "$vmid" ]]; then
+if [[ -n "${preferred_vmid}" ]] && ! qm config "${preferred_vmid}" >/dev/null 2>&1; then
+    vmid="${preferred_vmid}"
+fi
+if [[ -z "${vmid}" ]]; then
+    for id in $(seq 9000 9099); do
+        if ! qm config "$id" >/dev/null 2>&1; then
+            vmid="$id"
+            break
+        fi
+    done
+fi
+if [[ -z "${vmid}" ]]; then
     echo "    ERROR: no free VMID in 9000-9099." >&2
     exit 1
 fi
+echo "    Using VMID ${vmid} for '${template_name}' (preferred ${preferred_vmid:-scan})."
 
 tmp_img="/var/tmp/${iso_name}"
 cleanup() { rm -f "$tmp_img"; }
@@ -1438,10 +1467,88 @@ except:
     echo "✅ Ubuntu ${UBUNTU_VERSION} template created successfully"
 }
 
+# -------------------------------------------------------
+# prerequisite / prereq — one-command pre-apply setup (idempotent).
+#
+# Prepares everything `apply` needs, prints clear ensure/skip messages, and
+# ends with a short summary. Safe to re-run; exits non-zero if any step fails.
+#   local  : check_packages + ensure_network (define/start/autostart)
+#            + init_images (qcow2) for each target version
+#   remote : init_pve_preflight (connectivity/auth/storage/bridge, no
+#            auto-create) + download_iso + upload_iso + create_template
+#            for each target version
+#
+# --all-versions prepares 24.04 AND 26.04 in one run; the default prepares
+# only the selected Ubuntu version. Template VMIDs are version-specific
+# (24.04 -> 9000, 26.04 -> 9001) so both versions coexist on one node.
+# -------------------------------------------------------
+prerequisite() {
+    local orig_version="$UBUNTU_VERSION"
+
+    # Target Ubuntu versions to prepare.
+    local -a versions=("$orig_version")
+    if [[ "$ALL_VERSIONS" == "true" ]]; then
+        versions=("24.04" "26.04")
+    fi
+
+    local rc=0
+    local v
+
+    echo "============================================================"
+    echo " prerequisite — one-command pre-apply setup"
+    echo " platform=$PLATFORM environment=$ENV versions=${versions[*]}"
+    echo "============================================================"
+
+    if [[ "$PLATFORM" == "local" ]]; then
+        # Version-independent steps (run once).
+        check_packages || rc=1
+        ensure_network || rc=1
+
+        # Version-specific base image (qcow2).
+        for v in "${versions[@]}"; do
+            UBUNTU_VERSION="$v"
+            init_images || rc=1
+        done
+    else
+        # Version-independent PVE preflight (report-only, no auto-create-template).
+        init_pve_preflight || rc=1
+
+        # Version-specific ISO download/upload + cloud-init template.
+        for v in "${versions[@]}"; do
+            UBUNTU_VERSION="$v"
+            if download_iso && upload_iso && create_template; then
+                echo "prerequisite: ubuntu $v ISO + template ready."
+            else
+                echo "ERROR: prerequisite: failed to prepare ubuntu $v on Proxmox." >&2
+                rc=1
+            fi
+        done
+    fi
+
+    # Restore the originally-selected version (nothing runs after this, but
+    # keep the global clean regardless).
+    UBUNTU_VERSION="$orig_version"
+
+    echo ""
+    echo "============================================================"
+    echo " prerequisite summary ($PLATFORM/$ENV):"
+    echo "============================================================"
+    if (( rc == 0 )); then
+        echo "  ✅ all steps ensured or skipped. Ready to run:"
+        echo "     $0 $PLATFORM $ENV apply"
+    else
+        echo "  ❌ one or more steps failed — see errors above, fix and re-run." >&2
+    fi
+    echo "============================================================"
+
+    return $rc
+}
+
 
 case ${1:-} in
     "init")
-        # Fail loudly on any bootstrap step (no silent continuation).
+        # Run the same prerequisite bootstrap steps as `prerequisite`, but the
+        # init command fails loudly on any of them (no silent continuation).
         check_packages || exit 1
         ensure_network || exit 1
         init_images || exit 1
@@ -1450,6 +1557,9 @@ case ${1:-} in
             ensure_pm_creds || exit 1
         fi
         terraform -chdir="$TF_DIR" init
+        ;;
+    "prerequisite"|"prereq")
+        prerequisite || exit 1
         ;;
     "ansible-inventory")
         # Print the correct Ansible inventory file for the current platform/env
@@ -1519,11 +1629,16 @@ Env      : $ENV  (set TF_ENV or pass as second arg)
 TF dir   : $TF_DIR
 Ubuntu   : ${UBUNTU_VERSION} (set TF_UBUNTU_VERSION or pass --ubuntu-version=24.04|26.04)
 
-Usage: $0 [local|remote] [environment] [--ubuntu-version=24.04|26.04] [command]
+Usage: $0 [local|remote] [environment] [--ubuntu-version=24.04|26.04] [--all-versions] [command]
 
 Commands:
-  init              - Download images / check deps, bootstrap S3 state bucket, terraform init
-  fmt               - Reformat .tf files recursively
+  prerequisite    - One-command pre-apply setup (idempotent); alias: prereq
+                    local : packages + libvirt network + base image(s)
+                    remote: PVE preflight + ISO download/upload + template(s)
+  --all-versions  - (prerequisite only) prepare BOTH 24.04 and 26.04 in one run
+                    (default: only the selected --ubuntu-version)
+  init            - Download images / check deps, bootstrap S3 state bucket, terraform init
+  fmt             - Reformat .tf files recursively
   validate          - Dry-check syntax and module references
   plan              - Show what apply would do
   apply             - Create / update VMs; then wait for cloud-init + tailscale
@@ -1536,10 +1651,12 @@ Commands:
   status            - Show running VMs
   init-pve          - Pre-flight checks for remote (Proxmox): connectivity, auth, storage, bridge, template
   --auto-create-template  - optional flag for init-pve; creates cloud-init template via SSH if missing
-  recreate-network  - Recreate libvirt network (local only)
+  recreate-network  - Recreate libvirt network (local only; fails loudly on error)
   download-iso      - Download Ubuntu ${UBUNTU_VERSION} cloud image to ~/ISOs/ (remote)
   upload-iso        - Upload ISO to Proxmox storage (remote)
-  create-template   - Create cloud-init template VM 9000 on Proxmox (remote)
+  create-template   - Create cloud-init template on Proxmox (remote):
+                      24.04 -> VMID 9000 (backward-compatible), 26.04 -> VMID 9001;
+                      both versions coexist on one node
   ansible-inventory - Print path to the Ansible inventory file for current platform/env
 
 Environment combinations (6 total):
@@ -1557,7 +1674,13 @@ Examples:
   $0 remote staging apply
   TF_ENV=production TF_PLATFORM=local $0 apply
   TF_PLATFORM=remote $0 wait
-  # Remote setup sequence (default Ubuntu 24.04):
+  # One-command pre-apply setup (idempotent):
+  $0 local development prerequisite
+  $0 remote development prerequisite
+  # Prepare BOTH Ubuntu versions in one run:
+  $0 local development prerequisite --all-versions
+  $0 remote development prerequisite --all-versions
+  # Legacy remote setup sequence (still works, default Ubuntu 24.04):
   $0 remote development download-iso
   $0 remote development upload-iso
   $0 remote development create-template
