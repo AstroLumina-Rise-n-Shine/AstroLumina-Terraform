@@ -524,7 +524,11 @@ ensure_network() {
     return 0
 }
 
-# Idempotent: downloads base image and converts to qcow2 only if missing.
+# Idempotent: downloads base image and converts to qcow2 only if missing or
+# invalid. Existence alone is not enough: a failed/truncated download leaves a
+# 0-byte or corrupt file behind, and converting that produces a 0-byte qcow2
+# whose VM disks fail to boot ("not a bootable disk"). Both artifacts are
+# validated by content (base size / qcow2 virtual size) before being skipped.
 # Uses cached success state per Ubuntu version to avoid redundant checks.
 # Optional argument: Ubuntu version to prepare (default: $UBUNTU_VERSION).
 init_images() {
@@ -554,34 +558,76 @@ init_images() {
         sudo chown libvirt-qemu:kvm "$libvirt_img_path"
     fi
 
-    # Download base image if missing
-    if [[ ! -f "$base_image" ]]; then
-        echo "Base image not found at $base_image"
-        echo "Downloading Ubuntu ${ubuntu_ver}..."
+    # A real Ubuntu cloud image is hundreds of MB; anything smaller is a
+    # failed/truncated download and must be fetched again.
+    local min_base_bytes=$((100 * 1024 * 1024))
+
+    # Download base image if missing or invalid.
+    local base_ok=false
+    if [[ -f "$base_image" ]]; then
+        local base_size
+        base_size=$(sudo stat -c '%s' "$base_image" 2>/dev/null || echo 0)
+        if (( base_size >= min_base_bytes )); then
+            base_ok=true
+        else
+            echo "Base image is invalid (${base_size} bytes, expected >= ${min_base_bytes}) — re-downloading."
+        fi
+    fi
+
+    if [[ "$base_ok" != "true" ]]; then
+        echo "Downloading Ubuntu ${ubuntu_ver} to $base_image ..."
+        sudo rm -f "$base_image"
         sudo wget -O "$base_image" "$base_image_url" || {
             echo "ERROR: Failed to download Ubuntu ${ubuntu_ver}" >&2
             return 1
         }
+        local downloaded_size
+        downloaded_size=$(sudo stat -c '%s' "$base_image" 2>/dev/null || echo 0)
+        if (( downloaded_size < min_base_bytes )); then
+            echo "ERROR: Downloaded base image is too small (${downloaded_size} bytes) — download failed." >&2
+            return 1
+        fi
         sudo chmod 644 "$base_image"
         sudo chown libvirt-qemu:kvm "$base_image"
-        echo "...Download complete"
+        echo "...Download complete ($(( downloaded_size / 1024 / 1024 )) MB)"
     else
-        echo "Base image already exists: $base_image (skipped download)"
+        echo "Base image already exists and is valid: $base_image (skipped download)"
     fi
 
-    # Convert to qcow2 if missing
-    if [[ ! -f "$qcow2_image" ]]; then
-        echo "Ubuntu ${ubuntu_ver} QCOW2 image not found at $qcow2_image"
-        echo "Converting IMG to QCOW2..."
+    # Convert to qcow2 if missing or invalid (virtual size must be > 0).
+    local qcow2_ok=false
+    if [[ -f "$qcow2_image" ]]; then
+        local qcow2_virtual_size
+        qcow2_virtual_size=$(sudo qemu-img info --output=json "$qcow2_image" 2>/dev/null \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin).get("virtual-size", 0))' 2>/dev/null \
+            || echo 0)
+        if (( ${qcow2_virtual_size:-0} > 0 )); then
+            qcow2_ok=true
+        else
+            echo "QCOW2 image is invalid (virtual size ${qcow2_virtual_size:-0} bytes) — re-converting."
+        fi
+    fi
+
+    if [[ "$qcow2_ok" != "true" ]]; then
+        echo "Converting IMG to QCOW2: $qcow2_image ..."
+        sudo rm -f "$qcow2_image"
         sudo qemu-img convert -O qcow2 "$base_image" "$qcow2_image" || {
             echo "ERROR: Failed to convert image" >&2
             return 1
         }
+        local converted_size
+        converted_size=$(sudo qemu-img info --output=json "$qcow2_image" 2>/dev/null \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin).get("virtual-size", 0))' 2>/dev/null \
+            || echo 0)
+        if (( ${converted_size:-0} <= 0 )); then
+            echo "ERROR: Converted qcow2 image is invalid (virtual size 0)." >&2
+            return 1
+        fi
         sudo chmod 644 "$qcow2_image"
         sudo chown libvirt-qemu:kvm "$qcow2_image"
-        echo "...Done"
+        echo "...Done (virtual size $(( converted_size / 1024 / 1024 / 1024 )) GB)"
     else
-        echo "QCOW2 image already exists: $qcow2_image (skipped convert)"
+        echo "QCOW2 image already exists and is valid: $qcow2_image (skipped convert)"
     fi
 
     # Mark as done for this version
@@ -1322,28 +1368,43 @@ REMOTE_SETUP
 }
 
 # -------------------------------------------------------
-# Helper: Download Ubuntu ISO to ~/ISOs/
-# Idempotent: skips download if file already exists.
+# Helper: Download Ubuntu cloud image to ~/ISOs/
+# Idempotent: skips download only if the existing file is complete
+# (a failed download leaves a 0-byte file that must be re-fetched).
 # -------------------------------------------------------
 download_iso() {
     local iso_dir="${HOME}/ISOs"
     local iso_name="ubuntu-${UBUNTU_VERSION}-server-cloudimg-amd64.img"
     local iso_path="${iso_dir}/${iso_name}"
     local iso_url="https://cloud-images.ubuntu.com/releases/${UBUNTU_VERSION}/release/${iso_name}"
+    local min_bytes=$((100 * 1024 * 1024))
 
     echo "Downloading Ubuntu ${UBUNTU_VERSION} cloud image to ${iso_path}..."
     mkdir -p "${iso_dir}"
 
     if [[ -f "${iso_path}" ]]; then
-        echo "ISO already exists at ${iso_path} (skipping download)"
-        ls -lh "${iso_path}"
-        return 0
+        local existing_size
+        existing_size=$(stat -c '%s' "${iso_path}" 2>/dev/null || echo 0)
+        if (( existing_size >= min_bytes )); then
+            echo "ISO already exists at ${iso_path} (skipping download)"
+            ls -lh "${iso_path}"
+            return 0
+        fi
+        echo "Existing ISO is invalid (${existing_size} bytes) — re-downloading."
+        rm -f "${iso_path}"
     fi
 
     wget -O "${iso_path}" "${iso_url}" || {
         echo "ERROR: Failed to download ISO" >&2
         return 1
     }
+
+    local downloaded_size
+    downloaded_size=$(stat -c '%s' "${iso_path}" 2>/dev/null || echo 0)
+    if (( downloaded_size < min_bytes )); then
+        echo "ERROR: Downloaded ISO is too small (${downloaded_size} bytes) — download failed." >&2
+        return 1
+    fi
 
     echo "✅ Downloaded: ${iso_path}"
     ls -lh "${iso_path}"
