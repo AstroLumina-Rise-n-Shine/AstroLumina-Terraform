@@ -1,17 +1,21 @@
 <!--
   libvirt network definition — static IPs configured via cloud-init.
-  
-  All environments now use ipv4_address + ipv4_gateway in the libvirt_vm module,
+
+  All environments use ipv4_address + ipv4_gateway in the libvirt_vm module,
   which configures cloud-init to pin the interface directly at first boot.
-  No MAC-based DHCP reservations needed — the guest sets its own static IP.
-  
-  DHCP range starts at .213 to avoid conflicts with our static .210-.212.
+  No MAC-based DHCP reservations — the guest sets its own static IP
+  (ip_cp / ip_w1 / ip_w2 in variables.tfvars; the .terraform modules derive
+  per-VM static addresses from them).
+
+  The DHCP range starts at .213 and only serves leftovers; it never hands
+  out the static .210-.212 range. The bridge MAC element is omitted on
+  purpose: it is optional in libvirt network XML, and a placeholder MAC is
+  rejected by net-define.
 -->
 <network>
   <name>local</name>
   <forward mode='nat'/>
   <bridge name='virbr0' stp='on' delay='0'/>
-  <mac address='52:54:00:xx:yy:zz'/>
   <ip address='192.168.200.1' netmask='255.255.255.0'>
     <dhcp>
       <range start='192.168.200.213' end='192.168.200.254'/>
