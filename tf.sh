@@ -733,8 +733,15 @@ get_ips() {
         echo "ips: on remote, run 'terraform -chdir=$TF_DIR output vm_ips' instead."
         return 0
     fi
-    echo "Current DHCP leases:"
-    sudo virsh net-dhcp-leases default
+    echo "Static IPs (Terraform-pinned, ${ENV}):"
+    echo "  cp-01: ${VM_CP_01_IP}"
+    echo "  wk-01: ${VM_WK_01_IP}"
+    echo "  wk-02: ${VM_WK_02_IP}"
+    echo ""
+    echo "DHCP leases (network 'local', leftovers only):"
+    if ! sudo virsh net-dhcp-leases local 2>/dev/null; then
+        echo "  (no leases — expected: guests use their static cloud-init IPs)"
+    fi
     echo ""
     echo "VM status:"
     sudo virsh list --all
