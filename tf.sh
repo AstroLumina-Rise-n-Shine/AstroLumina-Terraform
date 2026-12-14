@@ -395,6 +395,110 @@ ensure_pm_creds() {
     return 0
 }
 
+# -------------------------------------------------------
+# SSH agent preflight (remote/Proxmox only)
+#
+# The bpg/proxmox provider ignores ~/.ssh/config and key files: it
+# authenticates to the PVE node through ssh-agent only. A missing agent fails
+# mid-apply (when cloud-init snippets are uploaded), so verify it up front and
+# start a reusable agent on a stable socket when needed.
+# -------------------------------------------------------
+_SSH_AGENT_SOCK_NAME="astrolumina-ssh-agent.sock"
+
+_ssh_agent_add_local_keys() {
+    local added=0 key
+    for key in "${PM_SSH_KEY:-}" "$HOME/.ssh/id_ed25519" "$HOME/.ssh/id_ecdsa" "$HOME/.ssh/id_rsa"; do
+        [[ -n "$key" && -f "$key" ]] || continue
+        if ssh-add "$key" >/dev/null 2>&1; then
+            added=1
+        fi
+    done
+    (( added == 1 ))
+}
+
+# True only when the agent's keys authenticate to the PVE node. The provider
+# ignores ~/.ssh/config and identity files, so clear them for this probe:
+# -F /dev/null drops user config, IdentityFile=none drops default key files.
+_ssh_agent_auths_pve() {
+    ssh -F /dev/null -o IdentityFile=none -o BatchMode=yes \
+        -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new \
+        "${1}@${2}" true >/dev/null 2>&1
+}
+
+ensure_ssh_agent() {
+    if [[ "$PLATFORM" != "remote" ]]; then
+        return 0
+    fi
+
+    if [[ "${_SSH_AGENT_VALIDATED:-0}" == "1" ]]; then
+        return 0
+    fi
+
+    local sock="${XDG_RUNTIME_DIR:-/tmp}/${_SSH_AGENT_SOCK_NAME}"
+    local rc=2
+
+    # Prefer the caller's agent, then the socket left by an earlier tf.sh run.
+    if [[ -n "${SSH_AUTH_SOCK:-}" ]]; then
+        ssh-add -l >/dev/null 2>&1
+        rc=$?
+    fi
+    if [[ $rc -ne 0 && -S "$sock" ]]; then
+        export SSH_AUTH_SOCK="$sock"
+        ssh-add -l >/dev/null 2>&1
+        rc=$?
+    fi
+
+    # rc 2: no reachable agent (socket unset, or stale) — start a persistent one.
+    if [[ $rc -eq 2 ]]; then
+        if [[ -S "$sock" ]]; then
+            rm -f "$sock" # stale socket from a dead agent
+        fi
+        local agent_out
+        if ! agent_out="$(ssh-agent -a "$sock" -s 2>&1)"; then
+            echo "ERROR: could not start ssh-agent on $sock" >&2
+            echo "$agent_out" >&2
+            return 1
+        fi
+        eval "$agent_out" >/dev/null 2>&1
+        export SSH_AUTH_SOCK="$sock"
+        rc=1
+    fi
+
+    # rc 1: agent reachable but empty — load the standard local keys.
+    if [[ $rc -eq 1 ]]; then
+        if ! _ssh_agent_add_local_keys; then
+            echo "ERROR: ssh-agent is running but has no identities, and no local" >&2
+            echo "key was found (looked for ~/.ssh/id_ed25519, id_ecdsa, id_rsa)." >&2
+            echo "Load the key authorized on the PVE node, then re-run:" >&2
+            echo "  ssh-add ~/.ssh/id_ed25519" >&2
+            return 1
+        fi
+    fi
+
+    local pve_host pve_user
+    pve_host="$(pve_ssh_host)"
+    pve_user="${PM_SSH_USER:-root}"
+
+    if ! _ssh_agent_auths_pve "$pve_user" "$pve_host"; then
+        # The agent may only hold unrelated keys (desktop keyring): retry after
+        # loading the standard local key files.
+        _ssh_agent_add_local_keys || true
+        if ! _ssh_agent_auths_pve "$pve_user" "$pve_host"; then
+            echo "ERROR: no ssh-agent identity can authenticate ${pve_user}@${pve_host}." >&2
+            echo "The Proxmox provider ignores ~/.ssh/config and key files; the key" >&2
+            echo "must be loaded in the agent and authorized on the PVE node." >&2
+            echo "  ssh-add -L                            # keys currently in the agent" >&2
+            echo "  ssh-add ~/.ssh/id_ed25519             # load a local key" >&2
+            echo "  ssh-copy-id ${pve_user}@${pve_host}   # authorize it on Proxmox" >&2
+            return 1
+        fi
+    fi
+
+    echo "ssh-agent OK — ${pve_user}@${pve_host} authenticated via agent"
+    _SSH_AGENT_VALIDATED=1
+    return 0
+}
+
 # Node inventory used by tailscale_start / wait_one_vm. Format:
 #   name:mac:static-ip:family:id:expected-hostname
 # MACs pin DHCP reservations for local/libvirt only; for remote they are ignored
@@ -1623,6 +1727,7 @@ case ${1:-} in
         ensure_state_backend || exit 1
         if [[ "$PLATFORM" == "remote" ]]; then
             ensure_pm_creds || exit 1
+            ensure_ssh_agent || exit 1
         fi
         terraform -chdir="$TF_DIR" init
         ;;
@@ -1641,17 +1746,20 @@ case ${1:-} in
         ;;
     "apply")
         ensure_tailscale_vars || exit 1
-        ensure_pm_creds
+        ensure_pm_creds || exit 1
+        ensure_ssh_agent || exit 1
         terraform -chdir="$TF_DIR" apply -auto-approve "${TFVARS_ARGS[@]}" "${VERSION_VAR_ARGS[@]}" || exit 1
         wait_all_vms "${2:-$WAIT_TIMEOUT_DEFAULT}" || exit 1
         ;;
     "plan")
         ensure_tailscale_vars || exit 1
-        ensure_pm_creds
+        ensure_pm_creds || exit 1
+        ensure_ssh_agent || exit 1
         terraform -chdir="$TF_DIR" plan "${TFVARS_ARGS[@]}" "${VERSION_VAR_ARGS[@]}"
         ;;
     "destroy")
         ensure_pm_creds || exit 1
+        ensure_ssh_agent || exit 1
         terraform -chdir="$TF_DIR" destroy -auto-approve "${TFVARS_ARGS[@]}" "${VERSION_VAR_ARGS[@]}"
         ;;
     "start")
