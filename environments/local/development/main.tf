@@ -7,14 +7,14 @@
 locals {
   # Ubuntu base image path (dynamic based on ubuntu_version variable)
   ubuntu_image_path = "/var/lib/libvirt/images/ubuntu-${var.ubuntu_version}.qcow2"
-  k8s_share_path    = var.k8s_repo_host_path != null ? var.k8s_repo_host_path : abspath("${path.module}/../../../AstroLumina-Kubernetes")
+  k8s_share_path    = var.k8s_repo_host_path != null ? var.k8s_repo_host_path : abspath("${path.module}/../../../../AstroLumina-Kubernetes")
 }
 
 # ============================================================
 # Module calls — libvirt path via modules/libvirt_vm
 # ============================================================
 module "rke2_cp_01" {
-  source = "git::https://github.com/AstroLumina-Rise-n-Shine/AstroLumina-Terraform-Library.git//modules/libvirt_vm?ref=2.0.0"
+  source = "git::https://github.com/AstroLumina-Rise-n-Shine/AstroLumina-Terraform-Library.git//modules/libvirt_vm?ref=2.0.1"
 
   vm_name            = "rke2-lbvrt-dev-cp-01"
   vcpu               = var.cp_vcpu
@@ -45,7 +45,7 @@ module "rke2_cp_01" {
 }
 
 module "rke2_wk_01" {
-  source = "git::https://github.com/AstroLumina-Rise-n-Shine/AstroLumina-Terraform-Library.git//modules/libvirt_vm?ref=2.0.0"
+  source = "git::https://github.com/AstroLumina-Rise-n-Shine/AstroLumina-Terraform-Library.git//modules/libvirt_vm?ref=2.0.1"
 
   vm_name            = "rke2-lbvrt-dev-wk-01"
   vcpu               = var.worker_vcpu
@@ -76,7 +76,7 @@ module "rke2_wk_01" {
 }
 
 module "rke2_wk_02" {
-  source = "git::https://github.com/AstroLumina-Rise-n-Shine/AstroLumina-Terraform-Library.git//modules/libvirt_vm?ref=2.0.0"
+  source = "git::https://github.com/AstroLumina-Rise-n-Shine/AstroLumina-Terraform-Library.git//modules/libvirt_vm?ref=2.0.1"
 
   vm_name            = "rke2-lbvrt-dev-wk-02"
   vcpu               = var.worker_vcpu

@@ -91,6 +91,8 @@ TF_DIR="$ENVIRONMENTS_DIR/$ENV"
 # -------------------------------------------------------
 # Ubuntu version selection (24.04 | 26.04)
 # Priority: --ubuntu-version CLI arg > TF_UBUNTU_VERSION env var > tfvars file > default (24.04)
+# The `prerequisite` command additionally accepts --all-versions to prepare
+# 24.04 AND 26.04 in one run; all other commands operate on a single version.
 # -------------------------------------------------------
 # Read ubuntu_version from tfvars file if it exists (for current platform/env)
 read_tfvars_ubuntu_version() {
@@ -110,7 +112,8 @@ read_tfvars_ubuntu_version() {
 TFVARS_UBUNTU_VERSION=$(read_tfvars_ubuntu_version) || TFVARS_UBUNTU_VERSION=""
 UBUNTU_VERSION="${TF_UBUNTU_VERSION:-${TFVARS_UBUNTU_VERSION:-24.04}}"
 
-# Parse --ubuntu-version flag early and remove it from args
+# Parse --ubuntu-version / --all-versions flags early and remove them from args
+ALL_VERSIONS="false"
 UBUNTU_ARGS=()
 i=1
 while [[ $i -le $# ]]; do
@@ -127,6 +130,9 @@ while [[ $i -le $# ]]; do
                 echo "ERROR: --ubuntu-version requires a value" >&2
                 exit 1
             fi
+            ;;
+        --all-versions)
+            ALL_VERSIONS="true"
             ;;
         *)
             UBUNTU_ARGS+=("$arg")
@@ -389,6 +395,110 @@ ensure_pm_creds() {
     return 0
 }
 
+# -------------------------------------------------------
+# SSH agent preflight (remote/Proxmox only)
+#
+# The bpg/proxmox provider ignores ~/.ssh/config and key files: it
+# authenticates to the PVE node through ssh-agent only. A missing agent fails
+# mid-apply (when cloud-init snippets are uploaded), so verify it up front and
+# start a reusable agent on a stable socket when needed.
+# -------------------------------------------------------
+_SSH_AGENT_SOCK_NAME="astrolumina-ssh-agent.sock"
+
+_ssh_agent_add_local_keys() {
+    local added=0 key
+    for key in "${PM_SSH_KEY:-}" "$HOME/.ssh/id_ed25519" "$HOME/.ssh/id_ecdsa" "$HOME/.ssh/id_rsa"; do
+        [[ -n "$key" && -f "$key" ]] || continue
+        if ssh-add "$key" >/dev/null 2>&1; then
+            added=1
+        fi
+    done
+    (( added == 1 ))
+}
+
+# True only when the agent's keys authenticate to the PVE node. The provider
+# ignores ~/.ssh/config and identity files, so clear them for this probe:
+# -F /dev/null drops user config, IdentityFile=none drops default key files.
+_ssh_agent_auths_pve() {
+    ssh -F /dev/null -o IdentityFile=none -o BatchMode=yes \
+        -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new \
+        "${1}@${2}" true >/dev/null 2>&1
+}
+
+ensure_ssh_agent() {
+    if [[ "$PLATFORM" != "remote" ]]; then
+        return 0
+    fi
+
+    if [[ "${_SSH_AGENT_VALIDATED:-0}" == "1" ]]; then
+        return 0
+    fi
+
+    local sock="${XDG_RUNTIME_DIR:-/tmp}/${_SSH_AGENT_SOCK_NAME}"
+    local rc=2
+
+    # Prefer the caller's agent, then the socket left by an earlier tf.sh run.
+    if [[ -n "${SSH_AUTH_SOCK:-}" ]]; then
+        ssh-add -l >/dev/null 2>&1
+        rc=$?
+    fi
+    if [[ $rc -ne 0 && -S "$sock" ]]; then
+        export SSH_AUTH_SOCK="$sock"
+        ssh-add -l >/dev/null 2>&1
+        rc=$?
+    fi
+
+    # rc 2: no reachable agent (socket unset, or stale) — start a persistent one.
+    if [[ $rc -eq 2 ]]; then
+        if [[ -S "$sock" ]]; then
+            rm -f "$sock" # stale socket from a dead agent
+        fi
+        local agent_out
+        if ! agent_out="$(ssh-agent -a "$sock" -s 2>&1)"; then
+            echo "ERROR: could not start ssh-agent on $sock" >&2
+            echo "$agent_out" >&2
+            return 1
+        fi
+        eval "$agent_out" >/dev/null 2>&1
+        export SSH_AUTH_SOCK="$sock"
+        rc=1
+    fi
+
+    # rc 1: agent reachable but empty — load the standard local keys.
+    if [[ $rc -eq 1 ]]; then
+        if ! _ssh_agent_add_local_keys; then
+            echo "ERROR: ssh-agent is running but has no identities, and no local" >&2
+            echo "key was found (looked for ~/.ssh/id_ed25519, id_ecdsa, id_rsa)." >&2
+            echo "Load the key authorized on the PVE node, then re-run:" >&2
+            echo "  ssh-add ~/.ssh/id_ed25519" >&2
+            return 1
+        fi
+    fi
+
+    local pve_host pve_user
+    pve_host="$(pve_ssh_host)"
+    pve_user="${PM_SSH_USER:-root}"
+
+    if ! _ssh_agent_auths_pve "$pve_user" "$pve_host"; then
+        # The agent may only hold unrelated keys (desktop keyring): retry after
+        # loading the standard local key files.
+        _ssh_agent_add_local_keys || true
+        if ! _ssh_agent_auths_pve "$pve_user" "$pve_host"; then
+            echo "ERROR: no ssh-agent identity can authenticate ${pve_user}@${pve_host}." >&2
+            echo "The Proxmox provider ignores ~/.ssh/config and key files; the key" >&2
+            echo "must be loaded in the agent and authorized on the PVE node." >&2
+            echo "  ssh-add -L                            # keys currently in the agent" >&2
+            echo "  ssh-add ~/.ssh/id_ed25519             # load a local key" >&2
+            echo "  ssh-copy-id ${pve_user}@${pve_host}   # authorize it on Proxmox" >&2
+            return 1
+        fi
+    fi
+
+    echo "ssh-agent OK — ${pve_user}@${pve_host} authenticated via agent"
+    _SSH_AGENT_VALIDATED=1
+    return 0
+}
+
 # Node inventory used by tailscale_start / wait_one_vm. Format:
 #   name:mac:static-ip:family:id:expected-hostname
 # MACs pin DHCP reservations for local/libvirt only; for remote they are ignored
@@ -430,57 +540,120 @@ check_packages() {
 # -------------------------------------------------------
 # Platform-specific bootstrap helpers
 # -------------------------------------------------------
+# Validate that a libvirt network XML file is well-formed (no sudo needed).
+# Uses xmllint when available, otherwise falls back to python3's ElementTree.
+# Prints a clear error and returns 1 when the file is missing or invalid.
+validate_network_xml() {
+    local net_xml="${1:-$SCRIPT_DIR/configs/local/network.xml}"
+    if [[ ! -f "$net_xml" ]]; then
+        echo "ERROR: network XML not found: $net_xml" >&2
+        return 1
+    fi
+    if command -v xmllint >/dev/null 2>&1; then
+        if ! xmllint --noout "$net_xml"; then
+            echo "ERROR: network XML is not well-formed: $net_xml" >&2
+            return 1
+        fi
+    else
+        if ! python3 -c 'import sys, xml.etree.ElementTree as ET; ET.parse(sys.argv[1])' "$net_xml"; then
+            echo "ERROR: network XML is not well-formed: $net_xml" >&2
+            return 1
+        fi
+    fi
+    return 0
+}
+
 # Idempotent: safe to call multiple times; checks existence before action.
+# Fails with a non-zero status when define/start/autostart cannot complete.
 ensure_network() {
     if [[ "$PLATFORM" != "local" ]]; then
         echo "network: N/A on remote (Proxmox uses vmbr0 directly)."
         return 0
     fi
 
+    local net_xml="$SCRIPT_DIR/configs/local/network.xml"
+
     # Fast path: already ensured this session
     if [[ "${_NETWORK_ENSURED:-0}" == "1" ]]; then
+        echo "network: already ensured earlier this session (skipped)."
         return 0
     fi
 
     echo "Ensuring libvirt network 'local'..."
 
-    # Check if network is defined
-    if ! sudo virsh net-info local &>/dev/null; then
-        echo "Network 'local' not defined — creating from config..."
-        sudo virsh net-define "$SCRIPT_DIR/configs/local/network.xml" || return 1
+    # Validate the XML before relying on it (catches bad MAC etc. early).
+    if ! validate_network_xml "$net_xml"; then
+        echo "ERROR: cannot proceed — fix the network XML first." >&2
+        return 1
     fi
 
-    # Check if network is active
-    if sudo virsh net-info local 2>/dev/null | grep -q "Active:.*yes"; then
-        echo "Network already active"
+    # Is the network defined?
+    if sudo virsh net-info local &>/dev/null; then
+        echo "network: 'local' already defined (skipped define)."
     else
-        echo "Starting network..."
-        sudo virsh net-start local || return 1
-        sudo virsh net-autostart local || return 1
+        echo "network: 'local' not defined — defining from $net_xml ..."
+        if ! sudo virsh net-define "$net_xml"; then
+            echo "ERROR: failed to define libvirt network 'local' from $net_xml." >&2
+            return 1
+        fi
+        echo "network: 'local' defined."
+    fi
+
+    # Is the network active?
+    if sudo virsh net-info local 2>/dev/null | grep -q "Active:.*yes"; then
+        echo "network: 'local' already active (skipped start)."
+    else
+        echo "network: starting 'local' ..."
+        if ! sudo virsh net-start local; then
+            echo "ERROR: failed to start libvirt network 'local'." >&2
+            return 1
+        fi
+        echo "network: 'local' started."
+    fi
+
+    # Ensure autostart (independent of how the network became active — a
+    # manually started network after a reboot may not be autostart-enabled).
+    if sudo virsh net-info local 2>/dev/null | grep -q "Autostart:.*yes"; then
+        echo "network: 'local' autostart already enabled."
+    else
+        echo "network: enabling autostart for 'local' ..."
+        if ! sudo virsh net-autostart local; then
+            echo "ERROR: failed to enable autostart for libvirt network 'local'." >&2
+            return 1
+        fi
+        echo "network: 'local' autostart enabled."
     fi
 
     _NETWORK_ENSURED=1
     return 0
 }
 
-# Idempotent: downloads base image and converts to qcow2 only if missing.
+# Idempotent: downloads base image and converts to qcow2 only if missing or
+# invalid. Existence alone is not enough: a failed/truncated download leaves a
+# 0-byte or corrupt file behind, and converting that produces a 0-byte qcow2
+# whose VM disks fail to boot ("not a bootable disk"). Both artifacts are
+# validated by content (base size / qcow2 virtual size) before being skipped.
 # Uses cached success state per Ubuntu version to avoid redundant checks.
+# Optional argument: Ubuntu version to prepare (default: $UBUNTU_VERSION).
 init_images() {
     if [[ "$PLATFORM" != "local" ]]; then
         echo "images: N/A on remote (Proxmox manages templates/storage pools)."
         return 0
     fi
 
+    local ubuntu_ver="${1:-$UBUNTU_VERSION}"
+
     # Fast path: already ensured this version this session
-    local cache_key="_IMAGES_ENSURED_${UBUNTU_VERSION//./_}"
+    local cache_key="_IMAGES_ENSURED_${ubuntu_ver//./_}"
     if [[ "${!cache_key:-0}" == "1" ]]; then
+        echo "images: ubuntu ${ubuntu_ver} already prepared this session (skipped)."
         return 0
     fi
 
     local libvirt_img_path="/var/lib/libvirt/images"
-    local base_image="${libvirt_img_path}/ubuntu-${UBUNTU_VERSION}-server-cloudimg-amd64.img"
-    local base_image_url="https://cloud-images.ubuntu.com/releases/${UBUNTU_VERSION}/release/ubuntu-${UBUNTU_VERSION}-server-cloudimg-amd64.img"
-    local qcow2_image="${libvirt_img_path}/ubuntu-${UBUNTU_VERSION}.qcow2"
+    local base_image="${libvirt_img_path}/ubuntu-${ubuntu_ver}-server-cloudimg-amd64.img"
+    local base_image_url="https://cloud-images.ubuntu.com/releases/${ubuntu_ver}/release/ubuntu-${ubuntu_ver}-server-cloudimg-amd64.img"
+    local qcow2_image="${libvirt_img_path}/ubuntu-${ubuntu_ver}.qcow2"
 
     # Ensure directory exists with correct permissions
     if [[ ! -d "$libvirt_img_path" ]]; then
@@ -489,34 +662,76 @@ init_images() {
         sudo chown libvirt-qemu:kvm "$libvirt_img_path"
     fi
 
-    # Download base image if missing
-    if [[ ! -f "$base_image" ]]; then
-        echo "Base image not found at $base_image"
-        echo "Downloading Ubuntu ${UBUNTU_VERSION}..."
-        sudo wget -O "$base_image" "$base_image_url" || {
-            echo "ERROR: Failed to download Ubuntu ${UBUNTU_VERSION}" >&2
-            return 1
-        }
-        sudo chmod 644 "$base_image"
-        sudo chown libvirt-qemu:kvm "$base_image"
-        echo "...Download complete"
-    else
-        echo "Base image already exists: $base_image"
+    # A real Ubuntu cloud image is hundreds of MB; anything smaller is a
+    # failed/truncated download and must be fetched again.
+    local min_base_bytes=$((100 * 1024 * 1024))
+
+    # Download base image if missing or invalid.
+    local base_ok=false
+    if [[ -f "$base_image" ]]; then
+        local base_size
+        base_size=$(sudo stat -c '%s' "$base_image" 2>/dev/null || echo 0)
+        if (( base_size >= min_base_bytes )); then
+            base_ok=true
+        else
+            echo "Base image is invalid (${base_size} bytes, expected >= ${min_base_bytes}) — re-downloading."
+        fi
     fi
 
-    # Convert to qcow2 if missing
-    if [[ ! -f "$qcow2_image" ]]; then
-        echo "Ubuntu ${UBUNTU_VERSION} QCOW2 image not found at $qcow2_image"
-        echo "Converting IMG to QCOW2..."
+    if [[ "$base_ok" != "true" ]]; then
+        echo "Downloading Ubuntu ${ubuntu_ver} to $base_image ..."
+        sudo rm -f "$base_image"
+        sudo wget -O "$base_image" "$base_image_url" || {
+            echo "ERROR: Failed to download Ubuntu ${ubuntu_ver}" >&2
+            return 1
+        }
+        local downloaded_size
+        downloaded_size=$(sudo stat -c '%s' "$base_image" 2>/dev/null || echo 0)
+        if (( downloaded_size < min_base_bytes )); then
+            echo "ERROR: Downloaded base image is too small (${downloaded_size} bytes) — download failed." >&2
+            return 1
+        fi
+        sudo chmod 644 "$base_image"
+        sudo chown libvirt-qemu:kvm "$base_image"
+        echo "...Download complete ($(( downloaded_size / 1024 / 1024 )) MB)"
+    else
+        echo "Base image already exists and is valid: $base_image (skipped download)"
+    fi
+
+    # Convert to qcow2 if missing or invalid (virtual size must be > 0).
+    local qcow2_ok=false
+    if [[ -f "$qcow2_image" ]]; then
+        local qcow2_virtual_size
+        qcow2_virtual_size=$(sudo qemu-img info --output=json "$qcow2_image" 2>/dev/null \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin).get("virtual-size", 0))' 2>/dev/null \
+            || echo 0)
+        if (( ${qcow2_virtual_size:-0} > 0 )); then
+            qcow2_ok=true
+        else
+            echo "QCOW2 image is invalid (virtual size ${qcow2_virtual_size:-0} bytes) — re-converting."
+        fi
+    fi
+
+    if [[ "$qcow2_ok" != "true" ]]; then
+        echo "Converting IMG to QCOW2: $qcow2_image ..."
+        sudo rm -f "$qcow2_image"
         sudo qemu-img convert -O qcow2 "$base_image" "$qcow2_image" || {
             echo "ERROR: Failed to convert image" >&2
             return 1
         }
+        local converted_size
+        converted_size=$(sudo qemu-img info --output=json "$qcow2_image" 2>/dev/null \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin).get("virtual-size", 0))' 2>/dev/null \
+            || echo 0)
+        if (( ${converted_size:-0} <= 0 )); then
+            echo "ERROR: Converted qcow2 image is invalid (virtual size 0)." >&2
+            return 1
+        fi
         sudo chmod 644 "$qcow2_image"
         sudo chown libvirt-qemu:kvm "$qcow2_image"
-        echo "...Done"
+        echo "...Done (virtual size $(( converted_size / 1024 / 1024 / 1024 )) GB)"
     else
-        echo "QCOW2 image already exists: $qcow2_image"
+        echo "QCOW2 image already exists and is valid: $qcow2_image (skipped convert)"
     fi
 
     # Mark as done for this version
@@ -529,13 +744,47 @@ recreate_network() {
         echo "recreate-network: not applicable on remote (Proxmox bridges are managed externally)." >&2
         return 1
     fi
-    echo "Recreating libvirt network..."
+
+    local net_xml="$SCRIPT_DIR/configs/local/network.xml"
+
+    echo "Recreating libvirt network 'local' ..."
+
+    # Validate the XML before relying on it.
+    if ! validate_network_xml "$net_xml"; then
+        echo "ERROR: aborting recreate — fix the network XML first." >&2
+        return 1
+    fi
+
+    # Best-effort teardown: a missing network is not an error here.
     sudo virsh net-destroy local 2>/dev/null || true
     sudo virsh net-undefine local 2>/dev/null || true
-    sudo virsh net-define "$SCRIPT_DIR/configs/local/network.xml"
-    sudo virsh net-start local
-    sudo virsh net-autostart local
-    echo "Network recreated"
+
+    # From here on, every step must succeed.
+    if ! sudo virsh net-define "$net_xml"; then
+        echo "ERROR: 'virsh net-define' failed — network NOT recreated (fix and re-run)." >&2
+        return 1
+    fi
+    echo "network: 'local' defined."
+
+    # A freshly defined network is inactive; guard anyway in case it is
+    # already active (e.g. autostart raced us between undefine and define).
+    if sudo virsh net-info local 2>/dev/null | grep -q "Active:.*yes"; then
+        echo "network: 'local' already active after define (skipped start)."
+    else
+        if ! sudo virsh net-start local; then
+            echo "ERROR: 'virsh net-start' failed — network defined but NOT active." >&2
+            return 1
+        fi
+        echo "network: 'local' started."
+    fi
+
+    if ! sudo virsh net-autostart local; then
+        echo "ERROR: 'virsh net-autostart' failed — network active but autostart NOT set." >&2
+        return 1
+    fi
+    echo "network: 'local' autostart enabled."
+
+    echo "Network recreated (defined, active, autostart)."
 }
 
 start_vms() {
@@ -588,8 +837,15 @@ get_ips() {
         echo "ips: on remote, run 'terraform -chdir=$TF_DIR output vm_ips' instead."
         return 0
     fi
-    echo "Current DHCP leases:"
-    sudo virsh net-dhcp-leases default
+    echo "Static IPs (Terraform-pinned, ${ENV}):"
+    echo "  cp-01: ${VM_CP_01_IP}"
+    echo "  wk-01: ${VM_WK_01_IP}"
+    echo "  wk-02: ${VM_WK_02_IP}"
+    echo ""
+    echo "DHCP leases (network 'local', leftovers only):"
+    if ! sudo virsh net-dhcp-leases local 2>/dev/null; then
+        echo "  (no leases — expected: guests use their static cloud-init IPs)"
+    fi
     echo ""
     echo "VM status:"
     sudo virsh list --all
@@ -1110,6 +1366,10 @@ except Exception:
 # Internal helper: create the cloud-init template on the Proxmox node via SSH.
 # The setup script runs ON the PVE host (bash -s over SSH), so qm/pvesm are
 # available and no fragile nested quoting is needed.
+#
+# Template VMIDs are version-specific so multiple Ubuntu versions can
+# coexist on one node: 24.04 -> 9000 (kept for backward compatibility),
+# 26.04 -> 9001. Unknown versions fall back to the first free ID in 9000-9099.
 _create_cloudinit_template_on_host() {
     local ubuntu_ver="${UBUNTU_VERSION}"
     local template_name="ubuntu-${ubuntu_ver}-cloudinit-template"
@@ -1117,6 +1377,12 @@ _create_cloudinit_template_on_host() {
     local iso_url="https://cloud-images.ubuntu.com/releases/${ubuntu_ver}/release/${iso_name}"
     local pm_storage="${PM_STORAGE:-local}"
     local bridge="${PM_NETWORK_BRIDGE:-vmbr0}"
+    local preferred_vmid=""
+    case "$ubuntu_ver" in
+        24.04) preferred_vmid="9000" ;;
+        26.04) preferred_vmid="9001" ;;
+        *)     preferred_vmid="" ;;
+    esac
 
     if ! pve_ssh true 2>/dev/null; then
         echo "    ERROR: cannot SSH to the Proxmox host (key auth failed and no usable PM_PASSWD/sshpass)." >&2
@@ -1125,7 +1391,7 @@ _create_cloudinit_template_on_host() {
     fi
 
     echo "    Creating '${template_name}' on node '${PM_NODE}' (storage=${pm_storage}, bridge=${bridge})..."
-    pve_ssh bash -s -- "$ubuntu_ver" "$template_name" "$iso_name" "$iso_url" "$pm_storage" "$bridge" <<'REMOTE_SETUP'
+    pve_ssh bash -s -- "$ubuntu_ver" "$template_name" "$iso_name" "$iso_url" "$pm_storage" "$bridge" "$preferred_vmid" <<'REMOTE_SETUP'
 set -euo pipefail
 ver="$1"
 template_name="$2"
@@ -1133,6 +1399,7 @@ iso_name="$3"
 iso_url="$4"
 pm_storage="$5"
 bridge="$6"
+preferred_vmid="${7:-}"
 
 # Idempotent: exact-name match first.
 existing=$(qm list 2>/dev/null | awk -v n="$template_name" '$2 == n {print $1; exit}')
@@ -1147,18 +1414,26 @@ if [[ -n "${existing}" ]]; then
     exit 1
 fi
 
-# Pick a free VMID in the 9000-9099 template range.
+# Pick a VMID: prefer the version-specific slot (24.04->9000, 26.04->9001)
+# when it is free, otherwise scan 9000-9099 for the first free ID. This lets
+# multiple Ubuntu versions coexist on one node without colliding.
 vmid=""
-for id in $(seq 9000 9099); do
-    if ! qm config "$id" >/dev/null 2>&1; then
-        vmid="$id"
-        break
-    fi
-done
-if [[ -z "$vmid" ]]; then
+if [[ -n "${preferred_vmid}" ]] && ! qm config "${preferred_vmid}" >/dev/null 2>&1; then
+    vmid="${preferred_vmid}"
+fi
+if [[ -z "${vmid}" ]]; then
+    for id in $(seq 9000 9099); do
+        if ! qm config "$id" >/dev/null 2>&1; then
+            vmid="$id"
+            break
+        fi
+    done
+fi
+if [[ -z "${vmid}" ]]; then
     echo "    ERROR: no free VMID in 9000-9099." >&2
     exit 1
 fi
+echo "    Using VMID ${vmid} for '${template_name}' (preferred ${preferred_vmid:-scan})."
 
 tmp_img="/var/tmp/${iso_name}"
 cleanup() { rm -f "$tmp_img"; }
@@ -1204,28 +1479,43 @@ REMOTE_SETUP
 }
 
 # -------------------------------------------------------
-# Helper: Download Ubuntu ISO to ~/ISOs/
-# Idempotent: skips download if file already exists.
+# Helper: Download Ubuntu cloud image to ~/ISOs/
+# Idempotent: skips download only if the existing file is complete
+# (a failed download leaves a 0-byte file that must be re-fetched).
 # -------------------------------------------------------
 download_iso() {
     local iso_dir="${HOME}/ISOs"
     local iso_name="ubuntu-${UBUNTU_VERSION}-server-cloudimg-amd64.img"
     local iso_path="${iso_dir}/${iso_name}"
     local iso_url="https://cloud-images.ubuntu.com/releases/${UBUNTU_VERSION}/release/${iso_name}"
+    local min_bytes=$((100 * 1024 * 1024))
 
     echo "Downloading Ubuntu ${UBUNTU_VERSION} cloud image to ${iso_path}..."
     mkdir -p "${iso_dir}"
 
     if [[ -f "${iso_path}" ]]; then
-        echo "ISO already exists at ${iso_path} (skipping download)"
-        ls -lh "${iso_path}"
-        return 0
+        local existing_size
+        existing_size=$(stat -c '%s' "${iso_path}" 2>/dev/null || echo 0)
+        if (( existing_size >= min_bytes )); then
+            echo "ISO already exists at ${iso_path} (skipping download)"
+            ls -lh "${iso_path}"
+            return 0
+        fi
+        echo "Existing ISO is invalid (${existing_size} bytes) — re-downloading."
+        rm -f "${iso_path}"
     fi
 
     wget -O "${iso_path}" "${iso_url}" || {
         echo "ERROR: Failed to download ISO" >&2
         return 1
     }
+
+    local downloaded_size
+    downloaded_size=$(stat -c '%s' "${iso_path}" 2>/dev/null || echo 0)
+    if (( downloaded_size < min_bytes )); then
+        echo "ERROR: Downloaded ISO is too small (${downloaded_size} bytes) — download failed." >&2
+        return 1
+    fi
 
     echo "✅ Downloaded: ${iso_path}"
     ls -lh "${iso_path}"
@@ -1349,17 +1639,100 @@ except:
     echo "✅ Ubuntu ${UBUNTU_VERSION} template created successfully"
 }
 
+# -------------------------------------------------------
+# prerequisite / prereq — one-command pre-apply setup (idempotent).
+#
+# Prepares everything `apply` needs, prints clear ensure/skip messages, and
+# ends with a short summary. Safe to re-run; exits non-zero if any step fails.
+#   local  : check_packages + ensure_network (define/start/autostart)
+#            + init_images (qcow2) for each target version
+#   remote : init_pve_preflight (connectivity/auth/storage/bridge, no
+#            auto-create) + download_iso + upload_iso + create_template
+#            for each target version
+#
+# --all-versions prepares 24.04 AND 26.04 in one run; the default prepares
+# only the selected Ubuntu version. Template VMIDs are version-specific
+# (24.04 -> 9000, 26.04 -> 9001) so both versions coexist on one node.
+# -------------------------------------------------------
+prerequisite() {
+    local orig_version="$UBUNTU_VERSION"
+
+    # Target Ubuntu versions to prepare.
+    local -a versions=("$orig_version")
+    if [[ "$ALL_VERSIONS" == "true" ]]; then
+        versions=("24.04" "26.04")
+    fi
+
+    local rc=0
+    local v
+
+    echo "============================================================"
+    echo " prerequisite — one-command pre-apply setup"
+    echo " platform=$PLATFORM environment=$ENV versions=${versions[*]}"
+    echo "============================================================"
+
+    if [[ "$PLATFORM" == "local" ]]; then
+        # Version-independent steps (run once).
+        check_packages || rc=1
+        ensure_network || rc=1
+
+        # Version-specific base image (qcow2).
+        for v in "${versions[@]}"; do
+            UBUNTU_VERSION="$v"
+            init_images || rc=1
+        done
+    else
+        # Version-independent PVE preflight (report-only, no auto-create-template).
+        init_pve_preflight || rc=1
+
+        # Version-specific ISO download/upload + cloud-init template.
+        for v in "${versions[@]}"; do
+            UBUNTU_VERSION="$v"
+            if download_iso && upload_iso && create_template; then
+                echo "prerequisite: ubuntu $v ISO + template ready."
+            else
+                echo "ERROR: prerequisite: failed to prepare ubuntu $v on Proxmox." >&2
+                rc=1
+            fi
+        done
+    fi
+
+    # Restore the originally-selected version (nothing runs after this, but
+    # keep the global clean regardless).
+    UBUNTU_VERSION="$orig_version"
+
+    echo ""
+    echo "============================================================"
+    echo " prerequisite summary ($PLATFORM/$ENV):"
+    echo "============================================================"
+    if (( rc == 0 )); then
+        echo "  ✅ all steps ensured or skipped. Ready to run:"
+        echo "     $0 $PLATFORM $ENV apply"
+    else
+        echo "  ❌ one or more steps failed — see errors above, fix and re-run." >&2
+    fi
+    echo "============================================================"
+
+    return $rc
+}
+
 
 case ${1:-} in
     "init")
-        check_packages
-        ensure_network
-        init_images
+        # Run the same prerequisite bootstrap steps as `prerequisite`, but the
+        # init command fails loudly on any of them (no silent continuation).
+        check_packages || exit 1
+        ensure_network || exit 1
+        init_images || exit 1
         ensure_state_backend || exit 1
         if [[ "$PLATFORM" == "remote" ]]; then
             ensure_pm_creds || exit 1
+            ensure_ssh_agent || exit 1
         fi
         terraform -chdir="$TF_DIR" init
+        ;;
+    "prerequisite"|"prereq")
+        prerequisite || exit 1
         ;;
     "ansible-inventory")
         # Print the correct Ansible inventory file for the current platform/env
@@ -1373,17 +1746,20 @@ case ${1:-} in
         ;;
     "apply")
         ensure_tailscale_vars || exit 1
-        ensure_pm_creds
+        ensure_pm_creds || exit 1
+        ensure_ssh_agent || exit 1
         terraform -chdir="$TF_DIR" apply -auto-approve "${TFVARS_ARGS[@]}" "${VERSION_VAR_ARGS[@]}" || exit 1
         wait_all_vms "${2:-$WAIT_TIMEOUT_DEFAULT}" || exit 1
         ;;
     "plan")
         ensure_tailscale_vars || exit 1
-        ensure_pm_creds
+        ensure_pm_creds || exit 1
+        ensure_ssh_agent || exit 1
         terraform -chdir="$TF_DIR" plan "${TFVARS_ARGS[@]}" "${VERSION_VAR_ARGS[@]}"
         ;;
     "destroy")
         ensure_pm_creds || exit 1
+        ensure_ssh_agent || exit 1
         terraform -chdir="$TF_DIR" destroy -auto-approve "${TFVARS_ARGS[@]}" "${VERSION_VAR_ARGS[@]}"
         ;;
     "start")
@@ -1429,11 +1805,16 @@ Env      : $ENV  (set TF_ENV or pass as second arg)
 TF dir   : $TF_DIR
 Ubuntu   : ${UBUNTU_VERSION} (set TF_UBUNTU_VERSION or pass --ubuntu-version=24.04|26.04)
 
-Usage: $0 [local|remote] [environment] [--ubuntu-version=24.04|26.04] [command]
+Usage: $0 [local|remote] [environment] [--ubuntu-version=24.04|26.04] [--all-versions] [command]
 
 Commands:
-  init              - Download images / check deps, bootstrap S3 state bucket, terraform init
-  fmt               - Reformat .tf files recursively
+  prerequisite    - One-command pre-apply setup (idempotent); alias: prereq
+                    local : packages + libvirt network + base image(s)
+                    remote: PVE preflight + ISO download/upload + template(s)
+  --all-versions  - (prerequisite only) prepare BOTH 24.04 and 26.04 in one run
+                    (default: only the selected --ubuntu-version)
+  init            - Download images / check deps, bootstrap S3 state bucket, terraform init
+  fmt             - Reformat .tf files recursively
   validate          - Dry-check syntax and module references
   plan              - Show what apply would do
   apply             - Create / update VMs; then wait for cloud-init + tailscale
@@ -1446,10 +1827,12 @@ Commands:
   status            - Show running VMs
   init-pve          - Pre-flight checks for remote (Proxmox): connectivity, auth, storage, bridge, template
   --auto-create-template  - optional flag for init-pve; creates cloud-init template via SSH if missing
-  recreate-network  - Recreate libvirt network (local only)
+  recreate-network  - Recreate libvirt network (local only; fails loudly on error)
   download-iso      - Download Ubuntu ${UBUNTU_VERSION} cloud image to ~/ISOs/ (remote)
   upload-iso        - Upload ISO to Proxmox storage (remote)
-  create-template   - Create cloud-init template VM 9000 on Proxmox (remote)
+  create-template   - Create cloud-init template on Proxmox (remote):
+                      24.04 -> VMID 9000 (backward-compatible), 26.04 -> VMID 9001;
+                      both versions coexist on one node
   ansible-inventory - Print path to the Ansible inventory file for current platform/env
 
 Environment combinations (6 total):
@@ -1467,7 +1850,13 @@ Examples:
   $0 remote staging apply
   TF_ENV=production TF_PLATFORM=local $0 apply
   TF_PLATFORM=remote $0 wait
-  # Remote setup sequence (default Ubuntu 24.04):
+  # One-command pre-apply setup (idempotent):
+  $0 local development prerequisite
+  $0 remote development prerequisite
+  # Prepare BOTH Ubuntu versions in one run:
+  $0 local development prerequisite --all-versions
+  $0 remote development prerequisite --all-versions
+  # Legacy remote setup sequence (still works, default Ubuntu 24.04):
   $0 remote development download-iso
   $0 remote development upload-iso
   $0 remote development create-template
