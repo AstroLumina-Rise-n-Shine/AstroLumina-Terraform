@@ -58,3 +58,15 @@ output "tailscale_hostnames" {
     worker_2      = "${module.rke2_wk_02.vm_name}.${var.tailscale_dns}"
   } : null
 }
+output "k8s_share_path" {
+  # Guard evaluated at plan/apply time: the 9p source directory must exist when
+  # sharing is enabled, otherwise QEMU fails to start the domain with an opaque
+  # fsdev error after the disks are already created. Empty string = sharing off.
+  description = "Host directory shared read-only into the VMs via 9p (empty = disabled)"
+  value       = local.k8s_share_path
+
+  precondition {
+    condition     = local.k8s_share_path == "" || can(fileset(local.k8s_share_path, "*"))
+    error_message = "k8s_share_path '${local.k8s_share_path}' is not a readable directory. Set k8s_repo_host_path in variables.tfvars (or TF_VAR_k8s_repo_host_path) to your AstroLumina-Kubernetes checkout, or set it to \"\" to disable 9p sharing."
+  }
+}
