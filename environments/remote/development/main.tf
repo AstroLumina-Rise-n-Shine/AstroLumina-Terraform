@@ -14,7 +14,7 @@ locals {
 # VM names include environment suffix (dev/stg/prd) for uniqueness
 # ============================================================
 module "rke2_cp_01" {
-  source = "git::https://github.com/AstroLumina-Rise-n-Shine/AstroLumina-Terraform-Library.git//modules/qm_vm?ref=2.0.1
+  source = "git::https://github.com/AstroLumina-Rise-n-Shine/AstroLumina-Terraform-Library.git//modules/qm_vm?ref=2.0.1"
 
   vm_name            = "rke2-qm-dev-cp-01"
   vcpu               = var.cp_vcpu
@@ -43,7 +43,7 @@ module "rke2_cp_01" {
 }
 
 module "rke2_wk_01" {
-  source = "git::https://github.com/AstroLumina-Rise-n-Shine/AstroLumina-Terraform-Library.git//modules/qm_vm?ref=2.0.1
+  source = "git::https://github.com/AstroLumina-Rise-n-Shine/AstroLumina-Terraform-Library.git//modules/qm_vm?ref=2.0.1"
 
   vm_name            = "rke2-qm-dev-wk-01"
   vcpu               = var.worker_vcpu
@@ -72,7 +72,7 @@ module "rke2_wk_01" {
 }
 
 module "rke2_wk_02" {
-  source = "git::https://github.com/AstroLumina-Rise-n-Shine/AstroLumina-Terraform-Library.git//modules/qm_vm?ref=2.0.1
+  source = "git::https://github.com/AstroLumina-Rise-n-Shine/AstroLumina-Terraform-Library.git//modules/qm_vm?ref=2.0.1"
 
   vm_name            = "rke2-qm-dev-wk-02"
   vcpu               = var.worker_vcpu
